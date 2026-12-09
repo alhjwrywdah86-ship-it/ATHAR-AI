@@ -13,6 +13,12 @@
     rejected: 'غير معتمد'
   };
 
+  const ENGINE_LABELS = {
+    running: 'يعمل بانتظام',
+    paused: 'متوقف مؤقتاً',
+    stopped: 'متوقف'
+  };
+
   let activeTab = 'dashboard';
   let activeWorkspaceId = window.AtharApi.demoState.workspace.id;
   let workspaces = [window.AtharApi.demoState.workspace];
@@ -20,6 +26,12 @@
   const viewport = document.getElementById('viewport');
   const wsSelect = document.getElementById('workspace-select');
   const toastBox = document.getElementById('toast-box');
+  const connectionLabel = document.getElementById('connection-mode-label');
+  const userBadge = document.getElementById('user-badge');
+  const openAuthBtn = document.getElementById('open-auth-btn');
+  const logoutBtn = document.getElementById('logout-btn');
+  const apiInput = document.getElementById('api-base-input');
+  const authModal = document.getElementById('auth-modal');
 
   function el(tag, className, text) {
     const node = document.createElement(tag);
@@ -33,7 +45,7 @@
     toastBox.className = isError ? 'toast error' : 'toast';
     setTimeout(() => {
       toastBox.classList.add('hidden');
-    }, 4000);
+    }, 4500);
   }
 
   function populateWorkspaces() {
@@ -43,40 +55,96 @@
       opt.value = ws.id;
       wsSelect.appendChild(opt);
     });
-    wsSelect.value = activeWorkspaceId;
+    if (workspaces.some((w) => w.id === activeWorkspaceId)) {
+      wsSelect.value = activeWorkspaceId;
+    } else if (workspaces[0]) {
+      activeWorkspaceId = workspaces[0].id;
+      wsSelect.value = activeWorkspaceId;
+    }
   }
 
-  async function fetchOrDemo(path, fallback) {
-    if (!window.AtharApi.hasLiveSession()) return fallback;
-    try {
-      return await window.AtharApi.request(path);
-    } catch {
+  function syncAuthUI() {
+    const session = window.AtharApi.getSession();
+    const isLive = window.AtharApi.hasLiveSession();
+
+    if (isLive && session) {
+      openAuthBtn.classList.add('hidden');
+      logoutBtn.classList.remove('hidden');
+
+      const userLabel = session.user
+        ? (session.user.full_name || '') + (session.user.email ? ' · ' + session.user.email : '')
+        : 'مستخدم موثق';
+      userBadge.textContent = userLabel.trim();
+      userBadge.classList.remove('hidden');
+
+      connectionLabel.textContent = 'متصل بالخادم السحابي';
+      connectionLabel.className = 'meta-text status-verified';
+    } else {
+      openAuthBtn.classList.remove('hidden');
+      logoutBtn.classList.add('hidden');
+      userBadge.textContent = '';
+      userBadge.classList.add('hidden');
+
+      connectionLabel.textContent = window.AtharApi.getApiBase()
+        ? 'وضع العرض المحلي (غير مسجل الدخول)'
+        : 'وضع العرض المحلي';
+      connectionLabel.className = 'meta-text';
+    }
+  }
+
+  async function fetchLiveOrDemo(path, fallback) {
+    if (!window.AtharApi.hasLiveSession()) {
       return fallback;
     }
+    return await window.AtharApi.request(path);
   }
 
   async function renderDashboard() {
     const demo = window.AtharApi.demoState;
-    const data = await fetchOrDemo('/api/v1/workspaces/' + activeWorkspaceId + '/dashboard', {
-      workspace: demo.workspace,
-      kpis: {
-        total_library: demo.items.length,
-        verified_count: demo.items.filter((i) => i.verification_status === 'verified').length,
-        scheduled_count: demo.schedules.filter((s) => s.status === 'pending').length,
-        published_count: demo.logs.filter((l) => l.status === 'success').length,
-        connected_pages: demo.accounts.length,
-        published_today: 1,
-        daily_post_limit: demo.workspace.daily_post_limit
-      }
-    });
+    const isLive = window.AtharApi.hasLiveSession();
+    let data;
+
+    try {
+      data = await fetchLiveOrDemo('/api/v1/workspaces/' + activeWorkspaceId + '/dashboard', {
+        workspace: demo.workspace,
+        kpis: {
+          total_library: demo.items.length,
+          verified_count: demo.items.filter((i) => i.verification_status === 'verified').length,
+          scheduled_count: demo.schedules.filter((s) => s.status === 'pending').length,
+          published_count: demo.logs.filter((l) => l.status === 'success').length,
+          connected_pages: demo.accounts.length,
+          published_today: 1,
+          daily_post_limit: demo.workspace.daily_post_limit
+        }
+      });
+    } catch (err) {
+      showToast(err.message || 'تعذر جلب بيانات لوحة التحكم من الخادم', true);
+      syncAuthUI();
+      return;
+    }
 
     const wrap = el('div', 'form-stack');
-    const hero = el('section', 'card');
-    hero.appendChild(el('div', 'meta-text', 'مساحة الصدقة الجارية · ' + data.workspace.timezone));
+    const hero = el('section', 'card form-stack');
+    const engineStatus = data.workspace.engine_status || 'running';
+    const modeNote = isLive ? 'متصل بالخادم السحابي' : 'وضع العرض المحلي';
+
+    hero.appendChild(
+      el(
+        'div',
+        'meta-text',
+        'مساحة الصدقة الجارية · ' +
+          (data.workspace.timezone || 'Asia/Aden') +
+          ' · حالة المحرك: ' +
+          (ENGINE_LABELS[engineStatus] || engineStatus) +
+          ' · ' +
+          modeNote
+      )
+    );
     hero.appendChild(el('h2', '', data.workspace.name));
-    hero.appendChild(el('p', 'meta-text', data.workspace.dedication_note));
+    hero.appendChild(el('p', 'meta-text', data.workspace.dedication_note || ''));
 
     const controls = el('div', 'btn-row');
+    const engineButtons = [];
     ['start', 'pause', 'stop', 'retry_failed'].forEach((act) => {
       const labels = {
         start: 'تشغيل النشر',
@@ -84,16 +152,41 @@
         stop: 'إيقاف',
         retry_failed: 'إعادة محاولة الفاشلة'
       };
-      const btn = el('button', act === 'start' ? 'btn btn-primary btn-sm' : 'btn btn-secondary btn-sm', labels[act]);
+      const btn = el(
+        'button',
+        act === 'start' ? 'btn btn-primary btn-sm' : 'btn btn-secondary btn-sm',
+        labels[act]
+      );
+      engineButtons.push(btn);
+
       btn.addEventListener('click', async () => {
         if (window.AtharApi.hasLiveSession()) {
-          const res = await window.AtharApi.request('/api/v1/workspaces/' + activeWorkspaceId + '/engine/' + act, { method: 'POST' });
-          showToast(res.message);
+          engineButtons.forEach((b) => (b.disabled = true));
+          try {
+            const res = await window.AtharApi.request(
+              '/api/v1/workspaces/' + activeWorkspaceId + '/engine/' + act,
+              { method: 'POST' }
+            );
+            showToast(res.message || 'تم تنفيذ أمر المحرك على الخادم السحابي');
+            await renderActiveTab();
+          } catch (err) {
+            showToast(err.message || 'فشل إرسال الأمر إلى الخادم', true);
+            syncAuthUI();
+          } finally {
+            engineButtons.forEach((b) => (b.disabled = false));
+          }
         } else {
-          demo.workspace.engine_status = act === 'start' ? 'running' : act === 'pause' ? 'paused' : act === 'stop' ? 'stopped' : demo.workspace.engine_status;
+          demo.workspace.engine_status =
+            act === 'start'
+              ? 'running'
+              : act === 'pause'
+                ? 'paused'
+                : act === 'stop'
+                  ? 'stopped'
+                  : demo.workspace.engine_status;
           showToast('تم تحديث حالة المحرك في وضع العرض المحلي');
+          renderActiveTab();
         }
-        renderActiveTab();
       });
       controls.appendChild(btn);
     });
@@ -118,9 +211,16 @@
 
   async function renderLibrary() {
     const demo = window.AtharApi.demoState;
-    const res = await fetchOrDemo('/api/v1/workspaces/' + activeWorkspaceId + '/content', { items: demo.items });
-    const wrap = el('div', 'form-stack');
+    let res;
+    try {
+      res = await fetchLiveOrDemo('/api/v1/workspaces/' + activeWorkspaceId + '/content', { items: demo.items });
+    } catch (err) {
+      showToast(err.message || 'تعذر تحميل المكتبة من الخادم', true);
+      syncAuthUI();
+      return;
+    }
 
+    const wrap = el('div', 'form-stack');
     const formCard = el('form', 'card form-stack');
     formCard.appendChild(el('h3', '', 'إضافة نص إيماني جديد للمكتبة'));
     const titleInput = el('input', 'input');
@@ -138,15 +238,24 @@
     formCard.addEventListener('submit', async (e) => {
       e.preventDefault();
       if (window.AtharApi.hasLiveSession()) {
-        await window.AtharApi.request('/api/v1/workspaces/' + activeWorkspaceId + '/content', {
-          method: 'POST',
-          body: JSON.stringify({
-            category: 'general',
-            title: titleInput.value,
-            body_text: bodyInput.value,
-            source_reference: refInput.value
-          })
-        });
+        submitBtn.disabled = true;
+        try {
+          await window.AtharApi.request('/api/v1/workspaces/' + activeWorkspaceId + '/content', {
+            method: 'POST',
+            body: JSON.stringify({
+              category: 'general',
+              title: titleInput.value,
+              body_text: bodyInput.value,
+              source_reference: refInput.value
+            })
+          });
+          showToast('تمت إضافة النص وتدقيقه عبر الخادم السحابي');
+          renderLibrary();
+        } catch (err) {
+          showToast(err.message || 'فشل حفظ النص', true);
+        } finally {
+          submitBtn.disabled = false;
+        }
       } else {
         demo.items.unshift({
           id: 'c-' + Date.now(),
@@ -157,13 +266,13 @@
           verification_status: refInput.value ? 'verified' : 'needs_review',
           publish_count: 0
         });
+        showToast('تمت إضافة النص في وضع العرض المحلي');
+        renderLibrary();
       }
-      showToast('تمت إضافة النص وتدقيقه');
-      renderLibrary();
     });
     wrap.appendChild(formCard);
 
-    res.items.forEach((item) => {
+    (res.items || []).forEach((item) => {
       const card = el('article', 'card form-stack');
       card.appendChild(
         el(
@@ -185,9 +294,16 @@
 
   async function renderVerifier() {
     const demo = window.AtharApi.demoState;
-    const res = await fetchOrDemo('/api/v1/workspaces/' + activeWorkspaceId + '/content', { items: demo.items });
-    const pending = res.items.filter((i) => i.verification_status === 'needs_review');
+    let res;
+    try {
+      res = await fetchLiveOrDemo('/api/v1/workspaces/' + activeWorkspaceId + '/content', { items: demo.items });
+    } catch (err) {
+      showToast(err.message || 'تعذر تحميل قائمة المراجعة', true);
+      syncAuthUI();
+      return;
+    }
 
+    const pending = (res.items || []).filter((i) => i.verification_status === 'needs_review');
     const card = el('section', 'card form-stack');
     card.appendChild(el('h3', '', 'طابور المراجعة الشرعية (ATHAR VERIFY)'));
     if (pending.length === 0) {
@@ -203,28 +319,46 @@
 
         approveBtn.addEventListener('click', async () => {
           if (window.AtharApi.hasLiveSession()) {
-            await window.AtharApi.request('/api/v1/workspaces/' + activeWorkspaceId + '/verify/' + item.id + '/decision', {
-              method: 'POST',
-              body: JSON.stringify({ status: 'verified', reviewer_notes: 'اعتماد بشري' })
-            });
+            try {
+              await window.AtharApi.request(
+                '/api/v1/workspaces/' + activeWorkspaceId + '/verify/' + item.id + '/decision',
+                {
+                  method: 'POST',
+                  body: JSON.stringify({ status: 'verified', reviewer_notes: 'اعتماد بشري' })
+                }
+              );
+              showToast('تم اعتماد النص للنشر الآلي على الخادم');
+              renderVerifier();
+            } catch (err) {
+              showToast(err.message || 'تعذر تسجيل القرار', true);
+            }
           } else {
             item.verification_status = 'verified';
+            showToast('تم اعتماد النص محلياً');
+            renderVerifier();
           }
-          showToast('تم اعتماد النص للنشر الآلي');
-          renderVerifier();
         });
 
         rejectBtn.addEventListener('click', async () => {
           if (window.AtharApi.hasLiveSession()) {
-            await window.AtharApi.request('/api/v1/workspaces/' + activeWorkspaceId + '/verify/' + item.id + '/decision', {
-              method: 'POST',
-              body: JSON.stringify({ status: 'rejected', reviewer_notes: 'رفض بشري' })
-            });
+            try {
+              await window.AtharApi.request(
+                '/api/v1/workspaces/' + activeWorkspaceId + '/verify/' + item.id + '/decision',
+                {
+                  method: 'POST',
+                  body: JSON.stringify({ status: 'rejected', reviewer_notes: 'رفض بشري' })
+                }
+              );
+              showToast('تم رفض النص وحظره على الخادم');
+              renderVerifier();
+            } catch (err) {
+              showToast(err.message || 'تعذر تسجيل القرار', true);
+            }
           } else {
             item.verification_status = 'rejected';
+            showToast('تم رفض النص محلياً');
+            renderVerifier();
           }
-          showToast('تم رفض النص وحظره');
-          renderVerifier();
         });
 
         actions.append(approveBtn, rejectBtn);
@@ -237,8 +371,16 @@
 
   async function renderCards() {
     const demo = window.AtharApi.demoState;
-    const res = await fetchOrDemo('/api/v1/workspaces/' + activeWorkspaceId + '/content', { items: demo.items });
-    const verified = res.items.filter((i) => i.verification_status === 'verified');
+    let res;
+    try {
+      res = await fetchLiveOrDemo('/api/v1/workspaces/' + activeWorkspaceId + '/content', { items: demo.items });
+    } catch (err) {
+      showToast(err.message || 'تعذر تحميل النصوص لمصمم البطاقات', true);
+      syncAuthUI();
+      return;
+    }
+
+    const verified = (res.items || []).filter((i) => i.verification_status === 'verified');
     const grid = el('div', 'split-grid');
 
     const ctrl = el('div', 'card form-stack');
@@ -262,8 +404,9 @@
       selectTemplate.appendChild(opt);
     });
 
+    const activeWs = workspaces.find((w) => w.id === activeWorkspaceId);
     const footerInput = el('input', 'input');
-    footerInput.value = 'صدقة جارية — أثر طيب | لا ينقطع';
+    footerInput.value = 'صدقة جارية — ' + (activeWs ? activeWs.name : 'أثر طيب | لا ينقطع');
 
     const dlBtn = el('button', 'btn btn-primary', 'تنزيل PNG');
     ctrl.append(selectItem, selectTemplate, footerInput, dlBtn);
@@ -302,13 +445,23 @@
 
   async function renderScheduler() {
     const demo = window.AtharApi.demoState;
-    const accRes = await fetchOrDemo('/api/v1/workspaces/' + activeWorkspaceId + '/social-accounts', { accounts: demo.accounts });
-    const schedRes = await fetchOrDemo('/api/v1/workspaces/' + activeWorkspaceId + '/schedules', { schedules: demo.schedules });
+    let accRes;
+    let schedRes;
+    try {
+      [accRes, schedRes] = await Promise.all([
+        fetchLiveOrDemo('/api/v1/workspaces/' + activeWorkspaceId + '/social-accounts', { accounts: demo.accounts }),
+        fetchLiveOrDemo('/api/v1/workspaces/' + activeWorkspaceId + '/schedules', { schedules: demo.schedules })
+      ]);
+    } catch (err) {
+      showToast(err.message || 'تعذر تحميل بيانات الجدولة', true);
+      syncAuthUI();
+      return;
+    }
 
     const wrap = el('div', 'form-stack');
     const accCard = el('section', 'card form-stack');
     accCard.appendChild(el('h3', '', 'الصفحات المرتبطة'));
-    accRes.accounts.forEach((a) => {
+    (accRes.accounts || []).forEach((a) => {
       accCard.appendChild(el('div', 'meta-text', a.page_name + ' (' + a.platform + ') · ' + a.token_hint));
     });
     wrap.appendChild(accCard);
@@ -323,7 +476,7 @@
     tbl.appendChild(thead);
 
     const tbody = el('tbody');
-    schedRes.schedules.forEach((s) => {
+    (schedRes.schedules || []).forEach((s) => {
       const tr = el('tr');
       tr.append(
         el('td', '', s.content_title || 'تلقائي'),
@@ -341,12 +494,20 @@
 
   async function renderAnalytics() {
     const demo = window.AtharApi.demoState;
-    const res = await fetchOrDemo('/api/v1/workspaces/' + activeWorkspaceId + '/analytics', { logs: demo.logs });
+    let res;
+    try {
+      res = await fetchLiveOrDemo('/api/v1/workspaces/' + activeWorkspaceId + '/analytics', { logs: demo.logs });
+    } catch (err) {
+      showToast(err.message || 'تعذر تحميل السجلات', true);
+      syncAuthUI();
+      return;
+    }
+
     const card = el('section', 'card form-stack');
     card.appendChild(el('h3', '', 'سجل عمليات النشر'));
     const tbl = el('table', 'table');
     const tbody = el('tbody');
-    res.logs.forEach((l) => {
+    (res.logs || []).forEach((l) => {
       const tr = el('tr');
       tr.append(
         el('td', '', l.published_at),
@@ -389,35 +550,95 @@
     renderActiveTab();
   });
 
-  const apiInput = document.getElementById('api-base-input');
   apiInput.value = window.AtharApi.getApiBase();
-  document.getElementById('save-api-btn').addEventListener('click', () => {
-    window.AtharApi.setApiBase(apiInput.value.trim());
-    showToast('تم حفظ رابط الخادم');
+  document.getElementById('save-api-btn').addEventListener('click', async () => {
+    const saved = window.AtharApi.setApiBase(apiInput.value);
+    apiInput.value = saved;
+    syncAuthUI();
+    if (!saved) {
+      showToast('تم تفعيل وضع العرض المحلي');
+      renderActiveTab();
+      return;
+    }
+    try {
+      await window.AtharApi.request('/api/v1/health');
+      showToast('تم حفظ رابط الخادم والتحقق من الاتصال بنجاح');
+    } catch (err) {
+      showToast('تم حفظ الرابط، لكن تعذر الوصول للخادم: ' + err.message, true);
+    }
+    renderActiveTab();
   });
 
-  const authModal = document.getElementById('auth-modal');
-  document.getElementById('open-auth-btn').addEventListener('click', () => authModal.classList.remove('hidden'));
+  openAuthBtn.addEventListener('click', () => authModal.classList.remove('hidden'));
   document.getElementById('close-auth-btn').addEventListener('click', () => authModal.classList.add('hidden'));
+
+  logoutBtn.addEventListener('click', () => {
+    window.AtharApi.clearSession();
+    workspaces = [window.AtharApi.demoState.workspace];
+    activeWorkspaceId = window.AtharApi.demoState.workspace.id;
+    populateWorkspaces();
+    syncAuthUI();
+    showToast('تم تسجيل الخروج بنجاح');
+    renderActiveTab();
+  });
+
+  window.AtharApi.onUnauthorized(() => {
+    workspaces = [window.AtharApi.demoState.workspace];
+    activeWorkspaceId = window.AtharApi.demoState.workspace.id;
+    populateWorkspaces();
+    syncAuthUI();
+  });
 
   async function handleAuth(isRegister) {
     const email = document.getElementById('auth-email').value.trim();
     const password = document.getElementById('auth-password').value;
     const fullName = document.getElementById('auth-name').value.trim() || 'مشرف أثر';
+
+    // Ensure API base URL from input is normalized and saved before authenticating
+    const candidateBase = window.AtharApi.normalizeApiBase(apiInput.value || window.AtharApi.getApiBase());
+    if (candidateBase) {
+      window.AtharApi.setApiBase(candidateBase);
+      apiInput.value = candidateBase;
+    }
+
+    const loginBtn = document.getElementById('login-submit-btn');
+    const regBtn = document.getElementById('register-submit-btn');
+    loginBtn.disabled = true;
+    regBtn.disabled = true;
+
     try {
       const endpoint = isRegister ? '/api/v1/auth/register' : '/api/v1/auth/login';
       const body = isRegister ? { full_name: fullName, email, password } : { email, password };
       const res = await window.AtharApi.request(endpoint, { method: 'POST', body: JSON.stringify(body) });
-      window.AtharApi.setToken(res.access_token);
-      workspaces = res.workspaces || workspaces;
-      if (workspaces[0]) activeWorkspaceId = workspaces[0].id;
+
+      if (!res || !res.access_token) {
+        throw new Error('لم يُرجع الخادم رمز المصادقة access_token');
+      }
+
+      const returnedWorkspaces = Array.isArray(res.workspaces) && res.workspaces.length > 0
+        ? res.workspaces
+        : workspaces;
+      const selectedWsId = res.active_workspace_id || (returnedWorkspaces[0] && returnedWorkspaces[0].id) || activeWorkspaceId;
+
+      window.AtharApi.setSession({
+        access_token: res.access_token,
+        user: res.user || { email, full_name: fullName },
+        workspaces: returnedWorkspaces,
+        active_workspace_id: selectedWsId
+      });
+
+      workspaces = returnedWorkspaces;
+      activeWorkspaceId = selectedWsId;
       populateWorkspaces();
-      document.getElementById('connection-mode-label').textContent = 'متصل بالخادم';
+      syncAuthUI();
       authModal.classList.add('hidden');
-      showToast('تم تسجيل الدخول بنجاح');
-      renderActiveTab();
+      showToast('تم تسجيل الدخول والاتصال بالخادم السحابي بنجاح');
+      await renderActiveTab();
     } catch (err) {
       showToast(err.message === 'NO_API_BASE' ? 'يرجى ضبط رابط الخادم أولاً' : err.message, true);
+    } finally {
+      loginBtn.disabled = false;
+      regBtn.disabled = false;
     }
   }
 
@@ -429,9 +650,47 @@
 
   wsSelect.addEventListener('change', () => {
     activeWorkspaceId = wsSelect.value;
+    window.AtharApi.setActiveWorkspaceId(activeWorkspaceId);
     renderActiveTab();
   });
 
-  populateWorkspaces();
-  renderActiveTab();
+  async function initApp() {
+    const savedSession = window.AtharApi.getSession();
+    if (savedSession && window.AtharApi.getApiBase()) {
+      if (savedSession.workspaces.length > 0) {
+        workspaces = savedSession.workspaces;
+      }
+      if (savedSession.activeWorkspaceId) {
+        activeWorkspaceId = savedSession.activeWorkspaceId;
+      }
+      populateWorkspaces();
+      syncAuthUI();
+
+      try {
+        const me = await window.AtharApi.request('/api/v1/auth/me');
+        if (Array.isArray(me.workspaces) && me.workspaces.length > 0) {
+          workspaces = me.workspaces;
+          if (!workspaces.some((w) => w.id === activeWorkspaceId)) {
+            activeWorkspaceId = workspaces[0].id;
+          }
+          window.AtharApi.setSession({
+            access_token: savedSession.token,
+            user: me.user || savedSession.user,
+            workspaces: workspaces,
+            active_workspace_id: activeWorkspaceId
+          });
+          populateWorkspaces();
+          syncAuthUI();
+        }
+      } catch {
+        // Unauthorized handler clears session if 401; network error retains offline/retry notice
+      }
+    } else {
+      populateWorkspaces();
+      syncAuthUI();
+    }
+    await renderActiveTab();
+  }
+
+  initApp();
 })();

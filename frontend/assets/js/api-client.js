@@ -1,8 +1,10 @@
 (function (global) {
+  const DEFAULT_API_BASE = 'https://athar-ai-2a4q.onrender.com';
   const API_URL_STORAGE_KEY = 'athar_api_base_url';
-
-  // In-memory JWT token only (never persisted to localStorage)
-  let memoryToken = null;
+  const TOKEN_STORAGE_KEY = 'athar_access_token';
+  const USER_STORAGE_KEY = 'athar_user';
+  const WORKSPACES_STORAGE_KEY = 'athar_workspaces';
+  const ACTIVE_WORKSPACE_STORAGE_KEY = 'athar_active_workspace_id';
 
   const demoState = {
     workspace: {
@@ -86,24 +88,98 @@
     ]
   };
 
+  function normalizeApiBase(url) {
+    return String(url || '').trim().replace(/\s+/g, '').replace(/\/+$/, '');
+  }
+
   function getApiBase() {
-    return (localStorage.getItem(API_URL_STORAGE_KEY) || '').replace(/\/+$/, '');
+    const stored = localStorage.getItem(API_URL_STORAGE_KEY);
+    if (stored === null) {
+      return DEFAULT_API_BASE;
+    }
+    return normalizeApiBase(stored);
   }
 
   function setApiBase(url) {
-    if (!url) {
-      localStorage.removeItem(API_URL_STORAGE_KEY);
-    } else {
-      localStorage.setItem(API_URL_STORAGE_KEY, url.replace(/\/+$/, ''));
-    }
+    const normalized = normalizeApiBase(url);
+    localStorage.setItem(API_URL_STORAGE_KEY, normalized);
+    return normalized;
+  }
+
+  function getToken() {
+    const tok = localStorage.getItem(TOKEN_STORAGE_KEY) || sessionStorage.getItem(TOKEN_STORAGE_KEY) || '';
+    return tok.trim() || null;
   }
 
   function setToken(token) {
-    memoryToken = token;
+    const clean = String(token || '').trim();
+    if (!clean) {
+      localStorage.removeItem(TOKEN_STORAGE_KEY);
+      sessionStorage.removeItem(TOKEN_STORAGE_KEY);
+      return;
+    }
+    localStorage.setItem(TOKEN_STORAGE_KEY, clean);
+    sessionStorage.setItem(TOKEN_STORAGE_KEY, clean);
+  }
+
+  function setSession(session) {
+    if (!session || !session.access_token) {
+      clearSession();
+      return;
+    }
+    setToken(session.access_token);
+    if (session.user) {
+      localStorage.setItem(USER_STORAGE_KEY, JSON.stringify(session.user));
+    }
+    if (Array.isArray(session.workspaces)) {
+      localStorage.setItem(WORKSPACES_STORAGE_KEY, JSON.stringify(session.workspaces));
+    }
+    if (session.active_workspace_id) {
+      localStorage.setItem(ACTIVE_WORKSPACE_STORAGE_KEY, String(session.active_workspace_id));
+    }
+  }
+
+  function getSession() {
+    const token = getToken();
+    if (!token) return null;
+    let user = null;
+    let workspaces = [];
+    try {
+      user = JSON.parse(localStorage.getItem(USER_STORAGE_KEY) || 'null');
+    } catch {
+      user = null;
+    }
+    try {
+      workspaces = JSON.parse(localStorage.getItem(WORKSPACES_STORAGE_KEY) || '[]');
+      if (!Array.isArray(workspaces)) workspaces = [];
+    } catch {
+      workspaces = [];
+    }
+    const activeWorkspaceId = localStorage.getItem(ACTIVE_WORKSPACE_STORAGE_KEY) || (workspaces[0] && workspaces[0].id) || '';
+    return { token, user, workspaces, activeWorkspaceId };
+  }
+
+  function setActiveWorkspaceId(workspaceId) {
+    if (workspaceId) {
+      localStorage.setItem(ACTIVE_WORKSPACE_STORAGE_KEY, String(workspaceId));
+    }
+  }
+
+  function clearSession() {
+    localStorage.removeItem(TOKEN_STORAGE_KEY);
+    sessionStorage.removeItem(TOKEN_STORAGE_KEY);
+    localStorage.removeItem(USER_STORAGE_KEY);
+    localStorage.removeItem(WORKSPACES_STORAGE_KEY);
+    localStorage.removeItem(ACTIVE_WORKSPACE_STORAGE_KEY);
   }
 
   function hasLiveSession() {
-    return Boolean(getApiBase() && memoryToken);
+    return Boolean(getApiBase() && getToken());
+  }
+
+  let onUnauthorizedCallback = null;
+  function onUnauthorized(cb) {
+    onUnauthorizedCallback = cb;
   }
 
   async function request(path, options) {
@@ -111,23 +187,43 @@
     if (!base) {
       throw new Error('NO_API_BASE');
     }
+    const cleanPath = path.startsWith('/') ? path : '/' + path;
     const headers = Object.assign({ 'Content-Type': 'application/json' }, (options && options.headers) || {});
-    if (memoryToken) {
-      headers['Authorization'] = 'Bearer ' + memoryToken;
+    const token = getToken();
+    if (token && !headers['Authorization']) {
+      headers['Authorization'] = 'Bearer ' + token;
     }
-    const resp = await fetch(base + path, Object.assign({}, options, { headers }));
+
+    const resp = await fetch(base + cleanPath, Object.assign({}, options, { headers }));
     const data = await resp.json().catch(() => ({}));
+
+    if (resp.status === 401 && !cleanPath.startsWith('/api/v1/auth/login') && !cleanPath.startsWith('/api/v1/auth/register')) {
+      clearSession();
+      if (typeof onUnauthorizedCallback === 'function') {
+        onUnauthorizedCallback();
+      }
+      throw new Error(data.detail || data.error || 'انتهت صلاحية الجلسة، يرجى إعادة تسجيل الدخول');
+    }
+
     if (!resp.ok) {
-      throw new Error(data.detail || data.error || 'خطأ في الخادم');
+      throw new Error(data.detail || data.error || 'خطأ في الخادم (' + resp.status + ')');
     }
     return data;
   }
 
   global.AtharApi = {
+    DEFAULT_API_BASE,
+    normalizeApiBase,
     getApiBase,
     setApiBase,
+    getToken,
     setToken,
+    setSession,
+    getSession,
+    setActiveWorkspaceId,
+    clearSession,
     hasLiveSession,
+    onUnauthorized,
     request,
     demoState
   };
