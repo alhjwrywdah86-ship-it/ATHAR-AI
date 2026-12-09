@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>ATHAR AI | أثر — اجعل الخير أثراً لا ينقطع</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Cairo:wght@600;700;800&family=Noto+Naskh+Arabic:wght@400;600;700&family=Tajawal:wght@400;500;700&display=swap"
+      rel="stylesheet"
+    />
+    <link rel="stylesheet" href="assets/css/rtl.css" />
+  </head>
+  <body>
+    <div id="app-shell" class="app-shell">
+      <aside class="sidebar" id="sidebar">
+        <div class="sidebar-brand">أثر · ATHAR AI</div>
+        <nav class="nav-list" id="nav-list">
+          <button class="nav-btn active" data-tab="dashboard">لوحة التحكم</button>
+          <button class="nav-btn" data-tab="library">مكتبة المحتوى</button>
+          <button class="nav-btn" data-tab="verifier">المدقق الشرعي</button>
+          <button class="nav-btn" data-tab="cards">مصمم البطاقات</button>
+          <button class="nav-btn" data-tab="scheduler">الصفحات والجدولة</button>
+          <button class="nav-btn" data-tab="analytics">التحليلات والسجلات</button>
+          <button class="nav-btn" data-tab="guide">دليل الاستخدام</button>
+        </nav>
+        <div class="sidebar-footer">
+          <label class="field-label" for="api-base-input">رابط الخادم (API URL)</label>
+          <input id="api-base-input" class="input ltr" type="url" placeholder="https://api.example.com" />
+          <button id="save-api-btn" class="btn btn-secondary btn-sm" type="button">حفظ الاتصال</button>
+        </div>
+      </aside>
+
+      <div class="main-area">
+        <header class="topbar">
+          <div class="topbar-right">
+            <select id="workspace-select" class="select" aria-label="تبديل المساحة"></select>
+          </div>
+          <div class="topbar-left">
+            <span id="connection-mode-label" class="meta-text">وضع العرض المحلي</span>
+            <button id="open-auth-btn" class="btn btn-primary btn-sm" type="button">تسجيل الدخول</button>
+          </div>
+        </header>
+
+        <div id="toast-box" class="toast hidden" role="status"></div>
+        <main id="viewport" class="viewport"></main>
+      </div>
+    </div>
+
+    <!-- Auth Modal -->
+    <div id="auth-modal" class="modal-backdrop hidden">
+      <div class="modal-card">
+        <div class="modal-head">
+          <h3>تسجيل الدخول أو تفعيل الحساب</h3>
+          <button id="close-auth-btn" class="btn btn-secondary btn-sm" type="button">إغلاق</button>
+        </div>
+        <form id="auth-form" class="form-stack">
+          <label class="field-label">الاسم الكامل (عند التسجيل الجديد)</label>
+          <input id="auth-name" class="input" type="text" placeholder="مشرف أثر طيب" />
+          <label class="field-label">البريد الإلكتروني</label>
+          <input id="auth-email" class="input ltr" type="email" required placeholder="name@example.com" />
+          <label class="field-label">كلمة المرور</label>
+          <input id="auth-password" class="input ltr" type="password" required minlength="6" />
+          <div class="btn-row">
+            <button id="login-submit-btn" class="btn btn-primary" type="submit">دخول</button>
+            <button id="register-submit-btn" class="btn btn-secondary" type="button">حساب جديد</button>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <script src="assets/js/api-client.js"></script>
+    <script src="assets/js/card-designer.js"></script>
+    <script src="assets/js/app.js"></script>
+  </body>
+</html>

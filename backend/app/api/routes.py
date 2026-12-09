@@ -1,0 +1,867 @@
+import csv
+import io
+import json
+from datetime import datetime, timedelta, timezone
+from typing import List, Optional
+
+import httpx
+from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from pydantic import BaseModel, Field
+from sqlalchemy import desc, func
+from sqlalchemy.orm import Session
+
+from app.core.config import get_settings
+from app.core.security import (
+    create_access_token,
+    decode_access_token,
+    decrypt_social_token,
+    encrypt_social_token,
+    hash_password,
+    mask_token_hint,
+    verify_password,
+)
+from app.db.database import get_db, seed_pilot_workspace
+from app.db.models import (
+    CardDesign,
+    ContentItem,
+    PublishLog,
+    PublishSchedule,
+    SocialAccount,
+    User,
+    VerificationLog,
+    Workspace,
+)
+from app.services.publisher import execute_schedule_item, run_due_schedules_tick
+from app.services.verifier import run_athar_verify
+
+router = APIRouter(prefix="/api/v1")
+bearer_scheme = HTTPBearer(auto_error=False)
+
+
+# --- Pydantic v2 Schemas ---
+class RegisterRequest(BaseModel):
+    full_name: str = Field(min_length=2, max_length=150)
+    email: str = Field(min_length=5, max_length=255)
+    password: str = Field(min_length=6, max_length=128)
+
+
+class LoginRequest(BaseModel):
+    email: str
+    password: str
+
+
+class WorkspaceCreateRequest(BaseModel):
+    name: str = Field(min_length=2, max_length=180)
+    dedication_note: str = ""
+    timezone: str = "Asia/Aden"
+    daily_post_limit: int = Field(default=6, ge=1, le=50)
+
+
+class ContentCreateRequest(BaseModel):
+    category: str = "general"
+    title: str = Field(min_length=2, max_length=255)
+    body_text: str = Field(min_length=5)
+    source_reference: str = ""
+    hadith_grade: str = ""
+    tags: str = ""
+
+
+class BulkImportRequest(BaseModel):
+    items: List[ContentCreateRequest]
+
+
+class VerifyCheckRequest(BaseModel):
+    content_id: Optional[str] = None
+    category: str = "general"
+    title: str = ""
+    body_text: str = ""
+    source_reference: str = ""
+    hadith_grade: str = ""
+
+
+class VerifyDecisionRequest(BaseModel):
+    status: str  # verified | rejected | needs_review
+    reviewer_notes: str = ""
+
+
+class CardCreateRequest(BaseModel):
+    content_id: str
+    template_name: str = "emerald_classic"
+    aspect_ratio: str = "1:1"
+    custom_footer: str = ""
+    rendered_image_url: str = ""
+
+
+class SocialConnectRequest(BaseModel):
+    platform: str = "facebook"
+    page_id: str = Field(min_length=2)
+    page_name: str = Field(min_length=2)
+    access_token: str = Field(min_length=8)
+
+
+class ScheduleCreateRequest(BaseModel):
+    content_id: Optional[str] = None
+    social_account_id: str
+    card_design_id: Optional[str] = None
+    scheduled_for: Optional[datetime] = None
+    recurrence_rule: str = "once"
+    publish_now: bool = False
+
+
+# --- Dependencies ---
+def get_current_user(
+    credentials: Optional[HTTPAuthorizationCredentials] = Depends(bearer_scheme),
+    db: Session = Depends(get_db),
+) -> User:
+    if not credentials:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="يرجى تسجيل الدخول")
+    payload = decode_access_token(credentials.credentials)
+    if not payload or "sub" not in payload:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="انتهت صلاحية الجلسة")
+    user = db.get(User, payload["sub"])
+    if not user or not user.is_active:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="الحساب غير نشط")
+    return user
+
+
+def get_owned_workspace(
+    workspace_id: str,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> Workspace:
+    ws = (
+        db.query(Workspace)
+        .filter(Workspace.id == workspace_id, Workspace.owner_user_id == user.id)
+        .first()
+    )
+    if not ws:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="مساحة العمل غير موجودة")
+    return ws
+
+
+# --- Health & Auth ---
+@router.get("/health")
+def health_check(db: Session = Depends(get_db)):
+    settings = get_settings()
+    db.query(func.count(User.id)).scalar()
+    return {
+        "status": "ok",
+        "database": "connected",
+        "ai_provider": settings.AI_PROVIDER,
+        "storage_provider": settings.STORAGE_PROVIDER,
+        "meta_graph_version": settings.META_GRAPH_API_VERSION,
+        "scheduler": "active",
+    }
+
+
+@router.get("/auth/status")
+def auth_status(db: Session = Depends(get_db)):
+    cnt = db.query(func.count(User.id)).scalar() or 0
+    return {"needsSetup": cnt == 0}
+
+
+@router.post("/auth/register", status_code=201)
+def register(payload: RegisterRequest, db: Session = Depends(get_db)):
+    email = payload.email.strip().lower()
+    if db.query(User).filter(User.email == email).first():
+        raise HTTPException(status_code=409, detail="البريد الإلكتروني مسجل مسبقاً")
+
+    user = User(
+        full_name=payload.full_name.strip(),
+        email=email,
+        password_hash=hash_password(payload.password),
+    )
+    db.add(user)
+    db.commit()
+    db.refresh(user)
+
+    pilot_ws = seed_pilot_workspace(db, user.id)
+    token = create_access_token(user.id, user.email, user.full_name)
+    workspaces = db.query(Workspace).filter(Workspace.owner_user_id == user.id).all()
+    return {
+        "access_token": token,
+        "user": {"id": user.id, "full_name": user.full_name, "email": user.email},
+        "workspaces": workspaces,
+        "active_workspace_id": pilot_ws.id,
+    }
+
+
+@router.post("/auth/login")
+def login(payload: LoginRequest, db: Session = Depends(get_db)):
+    email = payload.email.strip().lower()
+    user = db.query(User).filter(User.email == email).first()
+    if not user or not verify_password(payload.password, user.password_hash):
+        raise HTTPException(status_code=401, detail="بيانات الدخول غير صحيحة")
+
+    token = create_access_token(user.id, user.email, user.full_name)
+    workspaces = db.query(Workspace).filter(Workspace.owner_user_id == user.id).all()
+    return {
+        "access_token": token,
+        "user": {"id": user.id, "full_name": user.full_name, "email": user.email},
+        "workspaces": workspaces,
+    }
+
+
+@router.get("/auth/me")
+def me(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    workspaces = db.query(Workspace).filter(Workspace.owner_user_id == user.id).all()
+    return {
+        "user": {"id": user.id, "full_name": user.full_name, "email": user.email},
+        "workspaces": workspaces,
+    }
+
+
+# --- Workspaces ---
+@router.get("/workspaces")
+def list_workspaces(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    return {"workspaces": db.query(Workspace).filter(Workspace.owner_user_id == user.id).all()}
+
+
+@router.post("/workspaces", status_code=201)
+def create_workspace(
+    payload: WorkspaceCreateRequest,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    ws = Workspace(
+        owner_user_id=user.id,
+        name=payload.name.strip(),
+        dedication_note=payload.dedication_note.strip(),
+        timezone=payload.timezone.strip(),
+        daily_post_limit=payload.daily_post_limit,
+    )
+    db.add(ws)
+    db.commit()
+    db.refresh(ws)
+    return {"workspace": ws}
+
+
+# --- 1. Dashboard & Engine Control ---
+@router.get("/workspaces/{workspace_id}/dashboard")
+def get_dashboard(ws: Workspace = Depends(get_owned_workspace), db: Session = Depends(get_db)):
+    total_lib = db.query(func.count(ContentItem.id)).filter(ContentItem.workspace_id == ws.id).scalar() or 0
+    verified_cnt = (
+        db.query(func.count(ContentItem.id))
+        .filter(ContentItem.workspace_id == ws.id, ContentItem.verification_status == "verified")
+        .scalar()
+        or 0
+    )
+    needs_review_cnt = (
+        db.query(func.count(ContentItem.id))
+        .filter(ContentItem.workspace_id == ws.id, ContentItem.verification_status == "needs_review")
+        .scalar()
+        or 0
+    )
+    rejected_cnt = (
+        db.query(func.count(ContentItem.id))
+        .filter(ContentItem.workspace_id == ws.id, ContentItem.verification_status == "rejected")
+        .scalar()
+        or 0
+    )
+    sched_cnt = (
+        db.query(func.count(PublishSchedule.id))
+        .filter(PublishSchedule.workspace_id == ws.id, PublishSchedule.status == "pending")
+        .scalar()
+        or 0
+    )
+    pub_cnt = (
+        db.query(func.count(PublishLog.id))
+        .filter(PublishLog.workspace_id == ws.id, PublishLog.status == "success")
+        .scalar()
+        or 0
+    )
+    fail_cnt = (
+        db.query(func.count(PublishLog.id))
+        .filter(PublishLog.workspace_id == ws.id, PublishLog.status == "failed")
+        .scalar()
+        or 0
+    )
+    conn_pages = (
+        db.query(func.count(SocialAccount.id))
+        .filter(SocialAccount.workspace_id == ws.id, SocialAccount.connection_status == "connected")
+        .scalar()
+        or 0
+    )
+
+    today_start = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
+    pub_today = (
+        db.query(func.count(PublishLog.id))
+        .filter(PublishLog.workspace_id == ws.id, PublishLog.status == "success", PublishLog.published_at >= today_start)
+        .scalar()
+        or 0
+    )
+    last_log = (
+        db.query(PublishLog)
+        .filter(PublishLog.workspace_id == ws.id)
+        .order_by(desc(PublishLog.published_at))
+        .first()
+    )
+    cat_rows = (
+        db.query(ContentItem.category, func.count(ContentItem.id))
+        .filter(ContentItem.workspace_id == ws.id)
+        .group_by(ContentItem.category)
+        .all()
+    )
+    recent_logs = (
+        db.query(PublishLog)
+        .filter(PublishLog.workspace_id == ws.id)
+        .order_by(desc(PublishLog.published_at))
+        .limit(8)
+        .all()
+    )
+
+    settings = get_settings()
+    return {
+        "workspace": ws,
+        "kpis": {
+            "total_library": total_lib,
+            "verified_count": verified_cnt,
+            "needs_review_count": needs_review_cnt,
+            "rejected_count": rejected_cnt,
+            "scheduled_count": sched_cnt,
+            "published_count": pub_cnt,
+            "failed_count": fail_cnt,
+            "connected_pages": conn_pages,
+            "published_today": pub_today,
+            "daily_post_limit": ws.daily_post_limit,
+            "last_published_at": last_log.published_at if last_log else None,
+        },
+        "health": {
+            "engine": ws.engine_status,
+            "facebook_connected": conn_pages > 0,
+            "database": "connected",
+            "scheduler": "active",
+            "ai_verifier": settings.AI_PROVIDER,
+        },
+        "categories": [{"category": c, "count": cnt} for c, cnt in cat_rows],
+        "recent_logs": recent_logs,
+    }
+
+
+@router.post("/workspaces/{workspace_id}/engine/{action}")
+async def engine_control(
+    action: str,
+    ws: Workspace = Depends(get_owned_workspace),
+    db: Session = Depends(get_db),
+):
+    if action in {"start", "resume"}:
+        ws.engine_status = "running"
+        db.commit()
+        await run_due_schedules_tick(db)
+        return {"engine_status": "running", "message": "تم تشغيل محرك النشر الآلي"}
+    if action == "pause":
+        ws.engine_status = "paused"
+        db.commit()
+        return {"engine_status": "paused", "message": "تم إيقاف المحرك مؤقتاً"}
+    if action == "stop":
+        ws.engine_status = "stopped"
+        db.commit()
+        return {"engine_status": "stopped", "message": "تم إيقاف محرك النشر"}
+    if action == "retry_failed":
+        failed = (
+            db.query(PublishSchedule)
+            .filter(PublishSchedule.workspace_id == ws.id, PublishSchedule.status == "failed")
+            .all()
+        )
+        succeeded = 0
+        for row in failed:
+            row.status = "pending"
+            db.commit()
+            ok, _, _ = await execute_schedule_item(db, row.id, bypass_engine_check=True)
+            if ok:
+                succeeded += 1
+        return {"retried": len(failed), "succeeded": succeeded, "message": f"تمت إعادة محاولة {len(failed)} مهمة"}
+    raise HTTPException(status_code=400, detail="أمر المحرك غير معروف")
+
+
+# --- 2. Content Library ---
+@router.get("/workspaces/{workspace_id}/content")
+def list_content(
+    category: Optional[str] = Query(default=None),
+    status_filter: Optional[str] = Query(default=None, alias="status"),
+    q: Optional[str] = Query(default=None),
+    ws: Workspace = Depends(get_owned_workspace),
+    db: Session = Depends(get_db),
+):
+    query = db.query(ContentItem).filter(ContentItem.workspace_id == ws.id)
+    if category and category != "all":
+        query = query.filter(ContentItem.category == category)
+    if status_filter and status_filter != "all":
+        query = query.filter(ContentItem.verification_status == status_filter)
+    if q and q.strip():
+        pat = f"%{q.strip()}%"
+        query = query.filter(
+            (ContentItem.title.ilike(pat))
+            | (ContentItem.body_text.ilike(pat))
+            | (ContentItem.source_reference.ilike(pat))
+        )
+    return {"items": query.order_by(desc(ContentItem.created_at)).all()}
+
+
+@router.post("/workspaces/{workspace_id}/content", status_code=201)
+async def create_content(
+    payload: ContentCreateRequest,
+    ws: Workspace = Depends(get_owned_workspace),
+    db: Session = Depends(get_db),
+):
+    verif = await run_athar_verify(
+        payload.category,
+        payload.title,
+        payload.body_text,
+        payload.source_reference,
+        payload.hadith_grade,
+    )
+    item = ContentItem(
+        workspace_id=ws.id,
+        category=payload.category,
+        title=payload.title.strip(),
+        body_text=payload.body_text.strip(),
+        source_reference=payload.source_reference.strip(),
+        hadith_grade=payload.hadith_grade.strip(),
+        tags=payload.tags.strip(),
+        verification_status=verif.status,
+    )
+    db.add(item)
+    db.flush()
+    db.add(
+        VerificationLog(
+            workspace_id=ws.id,
+            content_id=item.id,
+            checked_by="athar_verify_ai",
+            status=verif.status,
+            reasons=json.dumps(verif.reasons, ensure_ascii=False),
+            reviewer_notes=verif.notes,
+        )
+    )
+    db.commit()
+    db.refresh(item)
+    return {"item": item, "verification": verif}
+
+
+@router.post("/workspaces/{workspace_id}/content/import", status_code=201)
+async def import_content(
+    payload: BulkImportRequest,
+    ws: Workspace = Depends(get_owned_workspace),
+    db: Session = Depends(get_db),
+):
+    imported = []
+    for raw in payload.items[:50]:
+        verif = await run_athar_verify(
+            raw.category,
+            raw.title,
+            raw.body_text,
+            raw.source_reference,
+            raw.hadith_grade,
+        )
+        item = ContentItem(
+            workspace_id=ws.id,
+            category=raw.category,
+            title=raw.title.strip(),
+            body_text=raw.body_text.strip(),
+            source_reference=raw.source_reference.strip(),
+            hadith_grade=raw.hadith_grade.strip(),
+            tags=raw.tags.strip(),
+            verification_status=verif.status,
+        )
+        db.add(item)
+        db.flush()
+        db.add(
+            VerificationLog(
+                workspace_id=ws.id,
+                content_id=item.id,
+                checked_by="athar_verify_ai",
+                status=verif.status,
+                reasons=json.dumps(verif.reasons, ensure_ascii=False),
+                reviewer_notes=verif.notes,
+            )
+        )
+        imported.append(item)
+    db.commit()
+    return {"imported_count": len(imported), "items": imported}
+
+
+@router.delete("/workspaces/{workspace_id}/content/{content_id}")
+def delete_content(
+    content_id: str,
+    ws: Workspace = Depends(get_owned_workspace),
+    db: Session = Depends(get_db),
+):
+    item = (
+        db.query(ContentItem)
+        .filter(ContentItem.id == content_id, ContentItem.workspace_id == ws.id)
+        .first()
+    )
+    if not item:
+        raise HTTPException(status_code=404, detail="العنصر غير موجود")
+    db.delete(item)
+    db.commit()
+    return {"deleted": True}
+
+
+# --- 3. ATHAR VERIFY ---
+@router.post("/workspaces/{workspace_id}/verify/check")
+async def verify_check(
+    payload: VerifyCheckRequest,
+    ws: Workspace = Depends(get_owned_workspace),
+    db: Session = Depends(get_db),
+):
+    if payload.content_id:
+        item = (
+            db.query(ContentItem)
+            .filter(ContentItem.id == payload.content_id, ContentItem.workspace_id == ws.id)
+            .first()
+        )
+        if not item:
+            raise HTTPException(status_code=404, detail="العنصر غير موجود")
+        verif = await run_athar_verify(
+            item.category, item.title, item.body_text, item.source_reference, item.hadith_grade
+        )
+        item.verification_status = verif.status
+        db.add(
+            VerificationLog(
+                workspace_id=ws.id,
+                content_id=item.id,
+                checked_by="athar_verify_ai",
+                status=verif.status,
+                reasons=json.dumps(verif.reasons, ensure_ascii=False),
+                reviewer_notes=verif.notes,
+            )
+        )
+        db.commit()
+        return {"content_id": item.id, "verification": verif}
+
+    verif = await run_athar_verify(
+        payload.category, payload.title, payload.body_text, payload.source_reference, payload.hadith_grade
+    )
+    return {"verification": verif}
+
+
+@router.post("/workspaces/{workspace_id}/verify/{content_id}/decision")
+def verify_decision(
+    content_id: str,
+    payload: VerifyDecisionRequest,
+    ws: Workspace = Depends(get_owned_workspace),
+    db: Session = Depends(get_db),
+):
+    if payload.status not in {"verified", "rejected", "needs_review"}:
+        raise HTTPException(status_code=400, detail="حالة غير صالحة")
+    item = (
+        db.query(ContentItem)
+        .filter(ContentItem.id == content_id, ContentItem.workspace_id == ws.id)
+        .first()
+    )
+    if not item:
+        raise HTTPException(status_code=404, detail="العنصر غير موجود")
+    item.verification_status = payload.status
+    db.add(
+        VerificationLog(
+            workspace_id=ws.id,
+            content_id=item.id,
+            checked_by="human_reviewer",
+            status=payload.status,
+            reasons=json.dumps(["قرار المراجع البشري"], ensure_ascii=False),
+            reviewer_notes=payload.reviewer_notes.strip(),
+        )
+    )
+    db.commit()
+    db.refresh(item)
+    return {"item": item}
+
+
+@router.get("/workspaces/{workspace_id}/verify/logs")
+def verification_logs(ws: Workspace = Depends(get_owned_workspace), db: Session = Depends(get_db)):
+    logs = (
+        db.query(VerificationLog)
+        .filter(VerificationLog.workspace_id == ws.id)
+        .order_by(desc(VerificationLog.created_at))
+        .limit(50)
+        .all()
+    )
+    return {"logs": logs}
+
+
+# --- 4. Card Designs ---
+@router.get("/workspaces/{workspace_id}/cards")
+def list_cards(ws: Workspace = Depends(get_owned_workspace), db: Session = Depends(get_db)):
+    cards = (
+        db.query(CardDesign)
+        .filter(CardDesign.workspace_id == ws.id)
+        .order_by(desc(CardDesign.created_at))
+        .limit(30)
+        .all()
+    )
+    return {"cards": cards}
+
+
+@router.post("/workspaces/{workspace_id}/cards", status_code=201)
+def create_card(
+    payload: CardCreateRequest,
+    ws: Workspace = Depends(get_owned_workspace),
+    db: Session = Depends(get_db),
+):
+    card = CardDesign(
+        workspace_id=ws.id,
+        content_id=payload.content_id,
+        template_name=payload.template_name,
+        aspect_ratio=payload.aspect_ratio,
+        custom_footer=payload.custom_footer or f"صدقة جارية — {ws.name}",
+        rendered_image_url=payload.rendered_image_url,
+    )
+    db.add(card)
+    db.commit()
+    db.refresh(card)
+    return {"card": card}
+
+
+# --- 5. Social Accounts ---
+@router.get("/workspaces/{workspace_id}/social-accounts")
+def list_social_accounts(ws: Workspace = Depends(get_owned_workspace), db: Session = Depends(get_db)):
+    rows = db.query(SocialAccount).filter(SocialAccount.workspace_id == ws.id).all()
+    result = []
+    for row in rows:
+        try:
+            hint = mask_token_hint(decrypt_social_token(row.encrypted_access_token))
+        except Exception:
+            hint = "••••••••"
+        result.append(
+            {
+                "id": row.id,
+                "workspace_id": row.workspace_id,
+                "platform": row.platform,
+                "page_id": row.page_id,
+                "page_name": row.page_name,
+                "token_hint": hint,
+                "token_expires_at": row.token_expires_at,
+                "connection_status": row.connection_status,
+                "created_at": row.created_at,
+            }
+        )
+    return {"accounts": result}
+
+
+@router.post("/workspaces/{workspace_id}/social-accounts", status_code=201)
+def connect_social_account(
+    payload: SocialConnectRequest,
+    ws: Workspace = Depends(get_owned_workspace),
+    db: Session = Depends(get_db),
+):
+    encrypted = encrypt_social_token(payload.access_token.strip())
+    expires = datetime.now(timezone.utc) + timedelta(days=60)
+    existing = (
+        db.query(SocialAccount)
+        .filter(
+            SocialAccount.workspace_id == ws.id,
+            SocialAccount.platform == payload.platform,
+            SocialAccount.page_id == payload.page_id.strip(),
+        )
+        .first()
+    )
+    if existing:
+        existing.page_name = payload.page_name.strip()
+        existing.encrypted_access_token = encrypted
+        existing.token_expires_at = expires
+        existing.connection_status = "connected"
+        db.commit()
+        return {"account": {"id": existing.id, "page_name": existing.page_name, "connection_status": "connected"}}
+
+    acc = SocialAccount(
+        workspace_id=ws.id,
+        platform=payload.platform,
+        page_id=payload.page_id.strip(),
+        page_name=payload.page_name.strip(),
+        encrypted_access_token=encrypted,
+        token_expires_at=expires,
+        connection_status="connected",
+    )
+    db.add(acc)
+    db.commit()
+    db.refresh(acc)
+    return {"account": {"id": acc.id, "page_name": acc.page_name, "connection_status": acc.connection_status}}
+
+
+@router.post("/workspaces/{workspace_id}/social-accounts/{account_id}/test")
+async def test_social_account(
+    account_id: str,
+    ws: Workspace = Depends(get_owned_workspace),
+    db: Session = Depends(get_db),
+):
+    acc = (
+        db.query(SocialAccount)
+        .filter(SocialAccount.id == account_id, SocialAccount.workspace_id == ws.id)
+        .first()
+    )
+    if not acc:
+        raise HTTPException(status_code=404, detail="الحساب غير موجود")
+    plain = decrypt_social_token(acc.encrypted_access_token)
+    if plain.startswith(("MOCK_", "TEST_", "DEMO_")):
+        return {"ok": True, "mode": "simulation", "message": "الاتصال ناجح في وضع المحاكاة الآمنة"}
+
+    settings = get_settings()
+    async with httpx.AsyncClient(timeout=15.0) as client:
+        resp = await client.get(
+            f"https://graph.facebook.com/{settings.META_GRAPH_API_VERSION}/{acc.page_id}",
+            params={"fields": "id,name", "access_token": plain},
+        )
+        data = resp.json()
+        if resp.status_code >= 400 or "error" in data:
+            acc.connection_status = "expired"
+            db.commit()
+            raise HTTPException(status_code=400, detail=data.get("error", {}).get("message", "فشل الاتصال بـ Meta"))
+        acc.connection_status = "connected"
+        db.commit()
+        return {"ok": True, "mode": "live_meta", "message": f"تم التحقق من الصفحة: {data.get('name', acc.page_id)}"}
+
+
+@router.delete("/workspaces/{workspace_id}/social-accounts/{account_id}")
+def delete_social_account(
+    account_id: str,
+    ws: Workspace = Depends(get_owned_workspace),
+    db: Session = Depends(get_db),
+):
+    acc = (
+        db.query(SocialAccount)
+        .filter(SocialAccount.id == account_id, SocialAccount.workspace_id == ws.id)
+        .first()
+    )
+    if not acc:
+        raise HTTPException(status_code=404, detail="الحساب غير موجود")
+    db.delete(acc)
+    db.commit()
+    return {"deleted": True}
+
+
+# --- 6. Schedules ---
+@router.get("/workspaces/{workspace_id}/schedules")
+def list_schedules(ws: Workspace = Depends(get_owned_workspace), db: Session = Depends(get_db)):
+    rows = (
+        db.query(PublishSchedule)
+        .filter(PublishSchedule.workspace_id == ws.id)
+        .order_by(desc(PublishSchedule.scheduled_for))
+        .limit(100)
+        .all()
+    )
+    return {"schedules": rows}
+
+
+@router.post("/workspaces/{workspace_id}/schedules", status_code=201)
+async def create_schedule(
+    payload: ScheduleCreateRequest,
+    ws: Workspace = Depends(get_owned_workspace),
+    db: Session = Depends(get_db),
+):
+    if payload.content_id:
+        item = (
+            db.query(ContentItem)
+            .filter(ContentItem.id == payload.content_id, ContentItem.workspace_id == ws.id)
+            .first()
+        )
+        if not item:
+            raise HTTPException(status_code=404, detail="المحتوى غير موجود")
+        if item.verification_status != "verified":
+            raise HTTPException(status_code=422, detail="لا يمكن جدولة محتوى غير موثق شرعياً")
+
+    sched_time = datetime.now(timezone.utc) if payload.publish_now else (payload.scheduled_for or datetime.now(timezone.utc) + timedelta(hours=1))
+    sched = PublishSchedule(
+        workspace_id=ws.id,
+        content_id=payload.content_id,
+        social_account_id=payload.social_account_id,
+        card_design_id=payload.card_design_id,
+        scheduled_for=sched_time,
+        recurrence_rule=payload.recurrence_rule,
+        status="pending",
+    )
+    db.add(sched)
+    db.commit()
+    db.refresh(sched)
+
+    if payload.publish_now:
+        ok, msg, post_id = await execute_schedule_item(db, sched.id, bypass_engine_check=True)
+        return {"schedule": sched, "execution": {"success": ok, "message": msg, "post_id": post_id}}
+
+    return {"schedule": sched}
+
+
+@router.post("/workspaces/{workspace_id}/schedules/{schedule_id}/publish-now")
+async def publish_now(
+    schedule_id: str,
+    ws: Workspace = Depends(get_owned_workspace),
+    db: Session = Depends(get_db),
+):
+    sched = (
+        db.query(PublishSchedule)
+        .filter(PublishSchedule.id == schedule_id, PublishSchedule.workspace_id == ws.id)
+        .first()
+    )
+    if not sched:
+        raise HTTPException(status_code=404, detail="المهمة غير موجودة")
+    ok, msg, post_id = await execute_schedule_item(db, sched.id, bypass_engine_check=True)
+    return {"success": ok, "message": msg, "post_id": post_id}
+
+
+@router.delete("/workspaces/{workspace_id}/schedules/{schedule_id}")
+def delete_schedule(
+    schedule_id: str,
+    ws: Workspace = Depends(get_owned_workspace),
+    db: Session = Depends(get_db),
+):
+    sched = (
+        db.query(PublishSchedule)
+        .filter(PublishSchedule.id == schedule_id, PublishSchedule.workspace_id == ws.id)
+        .first()
+    )
+    if not sched:
+        raise HTTPException(status_code=404, detail="المهمة غير موجودة")
+    db.delete(sched)
+    db.commit()
+    return {"deleted": True}
+
+
+# --- 7. Analytics & CSV Export ---
+@router.get("/workspaces/{workspace_id}/analytics")
+def get_analytics(ws: Workspace = Depends(get_owned_workspace), db: Session = Depends(get_db)):
+    logs = (
+        db.query(PublishLog)
+        .filter(PublishLog.workspace_id == ws.id)
+        .order_by(desc(PublishLog.published_at))
+        .limit(100)
+        .all()
+    )
+    by_cat = (
+        db.query(ContentItem.category, func.count(ContentItem.id), func.sum(ContentItem.publish_count))
+        .filter(ContentItem.workspace_id == ws.id)
+        .group_by(ContentItem.category)
+        .all()
+    )
+    by_verif = (
+        db.query(ContentItem.verification_status, func.count(ContentItem.id))
+        .filter(ContentItem.workspace_id == ws.id)
+        .group_by(ContentItem.verification_status)
+        .all()
+    )
+    return {
+        "logs": logs,
+        "by_category": [{"category": c, "total": t, "total_publishes": p or 0} for c, t, p in by_cat],
+        "by_verification": [{"verification_status": v, "count": cnt} for v, cnt in by_verif],
+    }
+
+
+@router.get("/workspaces/{workspace_id}/analytics/export.csv")
+def export_analytics_csv(ws: Workspace = Depends(get_owned_workspace), db: Session = Depends(get_db)):
+    logs = (
+        db.query(PublishLog)
+        .filter(PublishLog.workspace_id == ws.id)
+        .order_by(desc(PublishLog.published_at))
+        .all()
+    )
+    buf = io.StringIO()
+    buf.write("\ufeff")
+    writer = csv.writer(buf)
+    writer.writerow(["published_at", "status", "platform_post_id", "error_message"])
+    for log in logs:
+        writer.writerow([log.published_at.isoformat(), log.status, log.platform_post_id, log.error_message])
+    return Response(
+        content=buf.getvalue(),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": 'attachment; filename="athar-publish-report.csv"'},
+    )
