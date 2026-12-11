@@ -783,8 +783,11 @@ async function startServer() {
 
     const accounts = rows.map((row) => {
       let hint = '••••••••';
+      let isSimulation = false;
       try {
-        hint = maskTokenHint(decryptToken(row.encrypted_access_token));
+        const plain = decryptToken(row.encrypted_access_token);
+        hint = maskTokenHint(plain);
+        isSimulation = plain.startsWith('MOCK_') || plain.startsWith('TEST_') || plain.startsWith('DEMO_');
       } catch {
         hint = '••••••••';
       }
@@ -795,6 +798,7 @@ async function startServer() {
         page_id: row.page_id,
         page_name: row.page_name,
         token_hint: hint,
+        is_simulation: isSimulation,
         token_expires_at: row.token_expires_at,
         connection_status: row.connection_status,
         created_at: row.created_at
@@ -815,14 +819,15 @@ async function startServer() {
 
     const cleanPlatform = platform === 'instagram' ? 'instagram' : 'facebook';
     const cleanPageId = (page_id || '').trim();
-    const cleanPageName = (page_name || '').trim();
+    const cleanPageName = (page_name || '').trim() || 'أثر طيب - لا ينقطع';
     const cleanToken = (access_token || '').trim();
 
-    if (!cleanPageId || !cleanPageName || cleanToken.length < 8) {
-      res.status(400).json({ error: 'يرجى إدخال معرف الصفحة واسمها ورمز الوصول (Access Token)' });
+    if (!cleanPageId || cleanToken.length < 8) {
+      res.status(400).json({ error: 'يرجى إدخال معرّف الصفحة الرقمي ورمز الوصول (Access Token)' });
       return;
     }
 
+    const isSimulation = cleanToken.startsWith('MOCK_') || cleanToken.startsWith('TEST_') || cleanToken.startsWith('DEMO_');
     const encrypted = encryptToken(cleanToken);
     const now = new Date().toISOString();
     const expiresAt = new Date(Date.now() + 60 * 24 * 60 * 60 * 1000).toISOString();
@@ -844,6 +849,7 @@ async function startServer() {
           page_id: cleanPageId,
           page_name: cleanPageName,
           token_hint: maskTokenHint(cleanToken),
+          is_simulation: isSimulation,
           token_expires_at: expiresAt,
           connection_status: 'connected',
           created_at: now
@@ -866,11 +872,114 @@ async function startServer() {
         page_id: cleanPageId,
         page_name: cleanPageName,
         token_hint: maskTokenHint(cleanToken),
+        is_simulation: isSimulation,
         token_expires_at: expiresAt,
         connection_status: 'connected',
         created_at: now
       }
     });
+  });
+
+  app.post('/api/v1/workspaces/:workspaceId/social-accounts/test-post', requireAuth, requireWorkspaceOwner, async (req: AuthenticatedRequest, res) => {
+    const wsId = req.workspace!.id;
+    const { account_id, page_id, access_token, message } = req.body as {
+      account_id?: string;
+      page_id?: string;
+      access_token?: string;
+      message?: string;
+    };
+
+    let targetPageId = (page_id || '').trim();
+    let plainToken = (access_token || '').trim();
+    let accountRow: { id: string; page_id: string; encrypted_access_token: string } | undefined;
+
+    if (account_id) {
+      accountRow = db
+        .prepare('SELECT id, page_id, encrypted_access_token FROM social_accounts WHERE id = ? AND workspace_id = ?')
+        .get(account_id, wsId) as { id: string; page_id: string; encrypted_access_token: string } | undefined;
+      if (!accountRow) {
+        res.status(404).json({ ok: false, status_code: 404, error: 'الصفحة المحددة غير موجودة' });
+        return;
+      }
+      if (!targetPageId) targetPageId = accountRow.page_id;
+      if (!plainToken) {
+        try {
+          plainToken = decryptToken(accountRow.encrypted_access_token);
+        } catch {
+          res.status(500).json({ ok: false, status_code: 500, error: 'فشل فك تشفير رمز الوصول المحفوظ' });
+          return;
+        }
+      }
+    }
+
+    if (!targetPageId || !plainToken) {
+      res.status(400).json({ ok: false, status_code: 400, error: 'يرجى تحديد معرّف الصفحة ورمز الوصول أولاً' });
+      return;
+    }
+
+    const cleanMessage = (message || '').trim() || 'أثر طيب - لا ينقطع: رسالة اختبار النشر الآلي عبر منصة أثر';
+
+    if (plainToken.startsWith('MOCK_') || plainToken.startsWith('TEST_') || plainToken.startsWith('DEMO_')) {
+      res.json({
+        ok: true,
+        mode: 'simulation',
+        status_code: 200,
+        post_id: `${targetPageId}_${Date.now().toString().slice(-8)}`,
+        message: 'تم تنفيذ المنشور التجريبي بنجاح في وضع المحاكاة الآمنة'
+      });
+      return;
+    }
+
+    const version = process.env.META_GRAPH_API_VERSION || 'v21.0';
+    try {
+      const params = new URLSearchParams({
+        message: cleanMessage,
+        access_token: plainToken
+      });
+      const resp = await fetch(`https://graph.facebook.com/${version}/${encodeURIComponent(targetPageId)}/feed`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: params.toString()
+      });
+      const data = (await resp.json()) as { id?: string; error?: { message?: string } };
+      if (!resp.ok || data.error) {
+        if (accountRow) {
+          db.prepare(`UPDATE social_accounts SET connection_status = 'expired' WHERE id = ?`).run(accountRow.id);
+        }
+        res.status(resp.status >= 400 ? resp.status : 400).json({
+          ok: false,
+          mode: 'live_meta',
+          status_code: resp.status,
+          post_id: '',
+          message: data.error?.message || `فشل النشر المباشر (HTTP ${resp.status})`
+        });
+        return;
+      }
+
+      if (accountRow) {
+        db.prepare(`UPDATE social_accounts SET connection_status = 'connected' WHERE id = ?`).run(accountRow.id);
+        db.prepare(`
+          INSERT INTO publish_logs (id, workspace_id, schedule_id, social_account_id, platform_post_id, status, error_message, published_at)
+          VALUES (?, ?, NULL, ?, ?, 'success', '', ?)
+        `).run(crypto.randomUUID(), wsId, accountRow.id, data.id || '', new Date().toISOString());
+      }
+
+      res.json({
+        ok: true,
+        mode: 'live_meta',
+        status_code: resp.status,
+        post_id: data.id || '',
+        message: 'تم نشر المنشور التجريبي بنجاح مباشرة على صفحة فيسبوك'
+      });
+    } catch (err) {
+      res.status(502).json({
+        ok: false,
+        mode: 'live_meta',
+        status_code: 502,
+        post_id: '',
+        message: err instanceof Error ? err.message : 'تعذر الوصول إلى خوادم Meta Graph API'
+      });
+    }
   });
 
   app.post('/api/v1/workspaces/:workspaceId/social-accounts/:accountId/test', requireAuth, requireWorkspaceOwner, async (req: AuthenticatedRequest, res) => {

@@ -75,6 +75,7 @@ export interface SocialAccount {
   page_id: string;
   page_name: string;
   token_hint: string;
+  is_simulation?: boolean;
   token_expires_at: string | null;
   connection_status: 'connected' | 'expired' | 'disconnected';
   created_at: string;

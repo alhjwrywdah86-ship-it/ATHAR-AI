@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Link2, PlugZap, Trash2, CalendarClock, Send } from 'lucide-react';
+import { Link2, PlugZap, Trash2, CalendarClock, Send, Eye, EyeOff, Pencil, RefreshCw } from 'lucide-react';
 import { apiRequest } from '../api';
 import {
   CardDesign,
@@ -23,6 +23,14 @@ interface SchedulerViewProps {
   onNotify: (msg: string, isError?: boolean) => void;
 }
 
+interface TestPostResponse {
+  ok: boolean;
+  status_code: number;
+  mode: string;
+  post_id: string;
+  message: string;
+}
+
 function formatDateTimeAr(iso: string): string {
   try {
     return new Intl.DateTimeFormat('ar-EG', {
@@ -32,6 +40,12 @@ function formatDateTimeAr(iso: string): string {
   } catch {
     return iso;
   }
+}
+
+function isAccountSimulation(acc: SocialAccount): boolean {
+  if (typeof acc.is_simulation === 'boolean') return acc.is_simulation;
+  const hint = String(acc.token_hint || '').trim().toUpperCase();
+  return hint.startsWith('MOCK') || hint.startsWith('TEST') || hint.startsWith('DEMO');
 }
 
 export const SchedulerView: React.FC<SchedulerViewProps> = ({
@@ -46,12 +60,22 @@ export const SchedulerView: React.FC<SchedulerViewProps> = ({
   onRefresh,
   onNotify
 }) => {
-  // Social connection form
+  // Social connection / edit form
   const [platform, setPlatform] = useState<'facebook' | 'instagram'>('facebook');
   const [pageId, setPageId] = useState('');
   const [pageName, setPageName] = useState('');
   const [accessToken, setAccessToken] = useState('');
+  const [showToken, setShowToken] = useState(false);
+  const [editingAccountId, setEditingAccountId] = useState<string | null>(null);
   const [connecting, setConnecting] = useState(false);
+
+  // Direct live test post panel
+  const [testAccountId, setTestAccountId] = useState<string>(accounts[0]?.id || '__draft__');
+  const [testMessage, setTestMessage] = useState<string>(
+    'أثر طيب - لا ينقطع: رسالة اختبار النشر الآلي عبر منصة أثر'
+  );
+  const [testingPost, setTestingPost] = useState(false);
+  const [testResult, setTestResult] = useState<TestPostResponse | null>(null);
 
   // Schedule creation form
   const verifiedItems = items.filter((i) => i.verification_status === 'verified');
@@ -67,21 +91,38 @@ export const SchedulerView: React.FC<SchedulerViewProps> = ({
 
   async function handleConnectPage(e: React.FormEvent) {
     e.preventDefault();
+    const cleanPageId = pageId.trim();
+    const cleanPageName = pageName.trim() || 'أثر طيب - لا ينقطع';
+    const cleanToken = accessToken.trim();
+    if (!cleanPageId || cleanToken.length < 8) {
+      onNotify('يرجى إدخال معرّف الصفحة الرقمي ورمز الوصول الممدد', true);
+      return;
+    }
+
     setConnecting(true);
     try {
-      await apiRequest(`/api/v1/workspaces/${workspaceId}/social-accounts`, token, {
-        method: 'POST',
-        body: JSON.stringify({
-          platform,
-          page_id: pageId,
-          page_name: pageName,
-          access_token: accessToken
-        })
-      });
+      const res = await apiRequest<{ account?: SocialAccount }>(
+        `/api/v1/workspaces/${workspaceId}/social-accounts`,
+        token,
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            platform,
+            page_id: cleanPageId,
+            page_name: cleanPageName,
+            access_token: cleanToken
+          })
+        }
+      );
       setPageId('');
       setPageName('');
       setAccessToken('');
-      onNotify('تم تشفير رمز الوصول على الخادم وربط الصفحة بنجاح');
+      setEditingAccountId(null);
+      if (res.account?.id) {
+        setTestAccountId(res.account.id);
+        setSelectedAccountId(res.account.id);
+      }
+      onNotify(`تم حفظ الرمز بنجاح (${res.account?.token_hint || 'EAA••••'}) وربط الصفحة`);
       await onRefresh();
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'فشل ربط الصفحة', true);
@@ -90,17 +131,99 @@ export const SchedulerView: React.FC<SchedulerViewProps> = ({
     }
   }
 
-  async function handleTestAccount(accountId: string) {
+  function handleStartEdit(acc: SocialAccount) {
+    setEditingAccountId(acc.id);
+    setPlatform(acc.platform);
+    setPageId(acc.page_id);
+    setPageName(acc.page_name || 'أثر طيب - لا ينقطع');
+    setAccessToken('');
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }
+
+  async function handleToggleMode(acc: SocialAccount) {
+    const isSim = isAccountSimulation(acc);
+    if (isSim) {
+      handleStartEdit(acc);
+      onNotify('أدخل رمز الوصول الممدد الحقيقي (EAA...) ثم اضغط «ربط وحفظ الصفحة»');
+      return;
+    }
     try {
-      const res = await apiRequest<{ message: string }>(
-        `/api/v1/workspaces/${workspaceId}/social-accounts/${accountId}/test`,
-        token,
-        { method: 'POST' }
-      );
-      onNotify(res.message);
+      await apiRequest(`/api/v1/workspaces/${workspaceId}/social-accounts`, token, {
+        method: 'POST',
+        body: JSON.stringify({
+          platform: acc.platform,
+          page_id: acc.page_id,
+          page_name: acc.page_name || 'أثر طيب - لا ينقطع',
+          access_token: 'MOCK_META_PAGE_TOKEN_ATHAR'
+        })
+      });
+      onNotify('تم تبديل الصفحة إلى وضع المحاكاة الآمن (MOCK)');
       await onRefresh();
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : 'فشل اختبار الاتصال', true);
+      onNotify(err instanceof Error ? err.message : 'تعذر تبديل وضع الصفحة', true);
+    }
+  }
+
+  async function handleDirectTestPost(overrideAccountId?: string) {
+    const targetId = overrideAccountId || testAccountId;
+    const useDraft = targetId === '__draft__' || !targetId;
+    const targetAcc = !useDraft ? accounts.find((a) => a.id === targetId) : undefined;
+    const cleanMsg = testMessage.trim() || 'أثر طيب - لا ينقطع: رسالة اختبار النشر الآلي عبر منصة أثر';
+
+    if (useDraft && (!pageId.trim() || !accessToken.trim())) {
+      setTestResult({
+        ok: false,
+        status_code: 400,
+        mode: 'validation',
+        post_id: '',
+        message: 'يرجى اختيار صفحة محفوظة أو إدخال معرّف الصفحة ورمز الوصول في النموذج أولاً.'
+      });
+      return;
+    }
+
+    setTestingPost(true);
+    try {
+      const payload: Record<string, string> = {
+        message: cleanMsg,
+        platform: targetAcc ? targetAcc.platform : platform
+      };
+      if (targetAcc) {
+        payload.account_id = targetAcc.id;
+        payload.page_id = targetAcc.page_id;
+      } else {
+        payload.page_id = pageId.trim();
+        payload.access_token = accessToken.trim();
+      }
+
+      const res = await apiRequest<TestPostResponse>(
+        `/api/v1/workspaces/${workspaceId}/social-accounts/test-post`,
+        token,
+        {
+          method: 'POST',
+          body: JSON.stringify(payload)
+        }
+      );
+      setTestResult({
+        ok: Boolean(res.ok),
+        status_code: res.status_code || (res.ok ? 200 : 400),
+        mode: res.mode || 'live_meta',
+        post_id: res.post_id || '',
+        message: res.message || (res.ok ? 'تم إرسال المنشور التجريبي بنجاح' : 'فشل الاختبار')
+      });
+      onNotify(res.message || 'تم تنفيذ المنشور التجريبي', !res.ok);
+      await onRefresh();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'تعذر تنفيذ المنشور التجريبي';
+      setTestResult({
+        ok: false,
+        status_code: 400,
+        mode: 'error',
+        post_id: '',
+        message: msg
+      });
+      onNotify(msg, true);
+    } finally {
+      setTestingPost(false);
     }
   }
 
@@ -182,21 +305,41 @@ export const SchedulerView: React.FC<SchedulerViewProps> = ({
 
   return (
     <div className="space-y-6">
-      {/* Social Accounts Manager */}
+      {/* Top Grid: Connect Real Page Form + Direct Live Test Post */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-        <section className="lg:col-span-5 bg-white border border-emerald-950/10 rounded-xl p-6 space-y-4">
-          <div className="pb-3 border-b border-slate-100">
-            <h2 className="text-base font-bold text-slate-900 flex items-center gap-2">
-              <Link2 className="w-4 h-4 text-[#14532d]" />
-              <span>ربط صفحة تواصل (Meta Graph API v21.0)</span>
-            </h2>
-            <p className="text-xs text-slate-500 mt-1">
-              تُشفر جميع رموز الوصول على الخادم ولا تُحفظ كنص صريح أو في المتصفح.
-            </p>
+        <section className="lg:col-span-6 bg-white border border-emerald-950/10 rounded-xl p-6 space-y-4">
+          <div className="pb-3 border-b border-slate-100 flex items-center justify-between gap-2">
+            <div>
+              <h2 className="text-base font-bold text-slate-900 flex items-center gap-2">
+                <Link2 className="w-4 h-4 text-[#14532d]" />
+                <span>
+                  {editingAccountId
+                    ? 'تعديل بيانات الصفحة والرمز'
+                    : 'ربط وحفظ صفحة فيسبوك (Meta Graph API v21.0)'}
+                </span>
+              </h2>
+              <p className="text-xs text-slate-500 mt-1">
+                تُشفر جميع رموز الوصول على الخادم ولا يُعرض الرمز كاملاً بعد الحفظ.
+              </p>
+            </div>
+            {editingAccountId && (
+              <button
+                type="button"
+                onClick={() => {
+                  setEditingAccountId(null);
+                  setPageId('');
+                  setPageName('');
+                  setAccessToken('');
+                }}
+                className="px-2.5 py-1 text-xs font-medium bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-lg shrink-0"
+              >
+                إلغاء التعديل
+              </button>
+            )}
           </div>
 
           <form onSubmit={handleConnectPage} className="space-y-3">
-            <div className="grid grid-cols-2 gap-3">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div>
                 <label className="block text-xs font-medium text-slate-700 mb-1">المنصة</label>
                 <select
@@ -209,7 +352,9 @@ export const SchedulerView: React.FC<SchedulerViewProps> = ({
                 </select>
               </div>
               <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">معرف الصفحة (Page ID)</label>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  معرّف الصفحة الرقمي (Page ID)
+                </label>
                 <input
                   type="text"
                   required
@@ -223,91 +368,194 @@ export const SchedulerView: React.FC<SchedulerViewProps> = ({
             </div>
 
             <div>
-              <label className="block text-xs font-medium text-slate-700 mb-1">اسم الصفحة</label>
+              <label className="block text-xs font-medium text-slate-700 mb-1">
+                اسم الصفحة (اختياري — الافتراضي: أثر طيب - لا ينقطع)
+              </label>
               <input
                 type="text"
-                required
                 value={pageName}
                 onChange={(e) => setPageName(e.target.value)}
-                placeholder="مثال: صفحة أثر طيب الدعوية"
+                placeholder="أثر طيب - لا ينقطع"
                 className="w-full px-3 py-2 text-xs bg-white border border-slate-300 rounded-lg"
               />
             </div>
 
             <div>
               <label className="block text-xs font-medium text-slate-700 mb-1">
-                رمز وصول الصفحة (Page Access Token)
+                رمز الوصول الممدد (Extended Page Access Token)
               </label>
-              <input
-                type="password"
-                required
-                dir="ltr"
-                value={accessToken}
-                onChange={(e) => setAccessToken(e.target.value)}
-                placeholder="EAA... أو MOCK_PAGE_TOKEN للاختبار"
-                className="w-full px-3 py-2 text-xs text-left bg-white border border-slate-300 rounded-lg font-mono-nums"
-              />
+              <div className="flex items-stretch gap-2">
+                <input
+                  type={showToken ? 'text' : 'password'}
+                  required
+                  dir="ltr"
+                  value={accessToken}
+                  onChange={(e) => setAccessToken(e.target.value)}
+                  placeholder="EAA... (أو رمز ممدد لصفحة فيسبوك)"
+                  className="flex-1 px-3 py-2 text-xs text-left bg-white border border-slate-300 rounded-lg font-mono-nums"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowToken((prev) => !prev)}
+                  className="px-3 py-2 text-xs font-medium bg-slate-100 hover:bg-slate-200 text-slate-800 rounded-lg flex items-center gap-1 shrink-0"
+                >
+                  {showToken ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                  <span>{showToken ? 'إخفاء' : 'إظهار'}</span>
+                </button>
+              </div>
             </div>
 
             <button
               type="submit"
               disabled={connecting}
-              className="w-full py-2 px-4 text-xs font-semibold bg-[#14532d] hover:bg-[#114525] text-white rounded-lg"
+              className="w-full py-2.5 px-4 text-xs font-semibold bg-[#14532d] hover:bg-[#114525] text-white rounded-lg"
             >
-              {connecting ? 'جاري التشفير والربط...' : 'تشفير التوكن وربط الصفحة'}
+              {connecting ? 'جاري التشفير والحفظ...' : 'ربط وحفظ الصفحة'}
             </button>
           </form>
         </section>
 
-        <section className="lg:col-span-7 bg-white border border-emerald-950/10 rounded-xl p-6">
-          <h3 className="text-base font-bold text-slate-900 pb-3 border-b border-slate-100">
-            الصفحات المرتبطة بهذه المساحة ({accounts.length})
-          </h3>
-          {accounts.length === 0 ? (
-            <p className="text-sm text-slate-500 py-8 text-center">
-              لم يتم ربط أي صفحة بعد. أضف معرف الصفحة والتوكن من النموذج المجاور.
+        {/* Direct Test Post Panel */}
+        <section className="lg:col-span-6 bg-white border border-emerald-950/10 rounded-xl p-6 space-y-4">
+          <div className="pb-3 border-b border-slate-100">
+            <h3 className="text-base font-bold text-slate-900 flex items-center gap-2">
+              <PlugZap className="w-4 h-4 text-[#b45309]" />
+              <span>اختبار منشور تجريبي مباشر</span>
+            </h3>
+            <p className="text-xs text-slate-500 mt-1">
+              يرسل طلباً فورياً لاختبار النشر المباشر لصفحة «أثر طيب - لا ينقطع» وعرض نتيجة الخادم.
             </p>
-          ) : (
-            <div className="divide-y divide-slate-100 mt-2">
-              {accounts.map((acc) => (
-                <div key={acc.id} className="py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                  <div>
-                    <p className="text-sm font-bold text-slate-900">{acc.page_name}</p>
-                    <p className="text-xs text-slate-500 font-mono-nums mt-0.5">
-                      {acc.platform} · ID: {acc.page_id} · الرمز: {acc.token_hint} ·{' '}
-                      <span
-                        className={`font-semibold ${
-                          acc.connection_status === 'connected' ? 'text-[#16A34A]' : 'text-[#DC2626]'
-                        }`}
-                      >
-                        {acc.connection_status === 'connected' ? 'متصل' : 'منتهي/مفصول'}
-                      </span>
-                    </p>
+          </div>
+
+          <div className="space-y-3">
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1">الصفحة المستهدفة للاختبار</label>
+              <select
+                value={testAccountId}
+                onChange={(e) => setTestAccountId(e.target.value)}
+                className="w-full px-3 py-2 text-xs bg-white border border-slate-300 rounded-lg"
+              >
+                {accounts.map((acc) => (
+                  <option key={acc.id} value={acc.id}>
+                    {acc.page_name || 'أثر طيب - لا ينقطع'} ({acc.page_id} ·{' '}
+                    {isAccountSimulation(acc) ? 'محاكاة' : 'حقيقي'})
+                  </option>
+                ))}
+                <option value="__draft__">استخدام المعرّف والرمز المدخلين في النموذج</option>
+              </select>
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1">نص المنشور التجريبي</label>
+              <textarea
+                rows={3}
+                value={testMessage}
+                onChange={(e) => setTestMessage(e.target.value)}
+                className="w-full px-3 py-2 text-xs bg-white border border-slate-300 rounded-lg"
+              />
+            </div>
+
+            <button
+              type="button"
+              disabled={testingPost}
+              onClick={() => handleDirectTestPost()}
+              className="w-full py-2.5 px-4 text-xs font-semibold bg-[#b45309] hover:bg-[#92400e] text-white rounded-lg"
+            >
+              {testingPost ? 'جاري إرسال الاختبار المباشر...' : 'اختبار منشور تجريبي مباشر'}
+            </button>
+
+            {testResult && (
+              <div
+                className={`p-3.5 rounded-lg border text-xs space-y-1 ${
+                  testResult.ok
+                    ? 'bg-emerald-50 border-emerald-200 text-emerald-950'
+                    : 'bg-red-50 border-red-200 text-red-900'
+                }`}
+              >
+                <div className="font-bold">
+                  حالة الطلب: {testResult.ok ? 'نجاح' : 'خطأ'} (رمز الاستجابة: {testResult.status_code}) ·{' '}
+                  {testResult.mode === 'simulation' ? 'وضع المحاكاة' : 'نشر فعلي عبر Meta Graph API'}
+                </div>
+                <div>رسالة الخادم: {testResult.message}</div>
+                {testResult.post_id && (
+                  <div className="font-mono-nums">معرّف المنشور (post_id): {testResult.post_id}</div>
+                )}
+              </div>
+            )}
+          </div>
+        </section>
+      </div>
+
+      {/* Connected Pages List */}
+      <section className="bg-white border border-emerald-950/10 rounded-xl p-6">
+        <h3 className="text-base font-bold text-slate-900 pb-3 border-b border-slate-100">
+          الصفحات المرتبطة ({accounts.length})
+        </h3>
+        {accounts.length === 0 ? (
+          <p className="text-sm text-slate-500 py-8 text-center">
+            لم يتم ربط أي صفحة بعد. أضف معرّف الصفحة والتوكن من النموذج أعلاه.
+          </p>
+        ) : (
+          <div className="space-y-3 mt-3">
+            {accounts.map((acc) => {
+              const isSim = isAccountSimulation(acc);
+              return (
+                <div
+                  key={acc.id}
+                  className="p-4 border border-emerald-950/10 rounded-xl bg-slate-50/60 flex flex-col gap-3"
+                >
+                  <div className="flex flex-wrap items-start justify-between gap-2">
+                    <div>
+                      <p className="text-sm font-bold text-slate-900">{acc.page_name || 'أثر طيب - لا ينقطع'}</p>
+                      <p className="text-xs text-slate-500 font-mono-nums mt-0.5">
+                        {acc.platform} · Page ID: {acc.page_id} · تم حفظ الرمز بنجاح ({acc.token_hint})
+                      </p>
+                    </div>
+                    <span className={`text-xs font-bold ${isSim ? 'text-[#B45309]' : 'text-[#16A34A]'}`}>
+                      {isSim ? 'وضع المحاكاة (MOCK)' : 'مرتبط حقيقي · جاهز للنشر'}
+                    </span>
                   </div>
-                  <div className="flex items-center gap-2 shrink-0">
+                  <div className="flex flex-wrap items-center gap-2">
                     <button
                       type="button"
-                      onClick={() => handleTestAccount(acc.id)}
-                      className="px-3 py-1.5 text-xs font-medium bg-slate-100 hover:bg-slate-200 text-slate-800 rounded-lg flex items-center gap-1 whitespace-nowrap shrink-0"
+                      disabled={testingPost}
+                      onClick={() => handleDirectTestPost(acc.id)}
+                      className="px-3 py-1.5 text-xs font-semibold bg-[#14532d] hover:bg-[#114525] text-white rounded-lg flex items-center gap-1 whitespace-nowrap"
                     >
                       <PlugZap className="w-3.5 h-3.5" />
-                      <span>اختبار الاتصال</span>
+                      <span>اختبار منشور تجريبي مباشر</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleStartEdit(acc)}
+                      className="px-3 py-1.5 text-xs font-medium bg-white border border-slate-200 hover:bg-slate-100 text-slate-800 rounded-lg flex items-center gap-1 whitespace-nowrap"
+                    >
+                      <Pencil className="w-3.5 h-3.5" />
+                      <span>تعديل الرمز/المعرّف</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleToggleMode(acc)}
+                      className="px-3 py-1.5 text-xs font-medium bg-white border border-slate-200 hover:bg-slate-100 text-slate-800 rounded-lg flex items-center gap-1 whitespace-nowrap"
+                    >
+                      <RefreshCw className="w-3.5 h-3.5" />
+                      <span>{isSim ? 'تبديل إلى حقيقي' : 'تبديل وضع المحاكاة/الحقيقي'}</span>
                     </button>
                     <button
                       type="button"
                       onClick={() => handleDeleteAccount(acc.id)}
-                      className="p-1.5 text-slate-400 hover:text-red-600 rounded-lg"
-                      title="فصل الصفحة"
+                      className="px-3 py-1.5 text-xs font-medium bg-red-600 hover:bg-red-700 text-white rounded-lg flex items-center gap-1 whitespace-nowrap"
                     >
-                      <Trash2 className="w-4 h-4" />
+                      <Trash2 className="w-3.5 h-3.5" />
+                      <span>حذف</span>
                     </button>
                   </div>
                 </div>
-              ))}
-            </div>
-          )}
-        </section>
-      </div>
+              );
+            })}
+          </div>
+        )}
+      </section>
 
       {/* Create Schedule */}
       <section className="bg-white border border-emerald-950/10 rounded-xl p-6 space-y-4">

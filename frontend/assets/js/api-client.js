@@ -211,6 +211,55 @@
     return data;
   }
 
+  function maskTokenHint(token) {
+    const clean = String(token || '').trim();
+    if (!clean) return '••••••••';
+    if (clean.length <= 6) return clean.slice(0, 2) + '••••';
+    return clean.slice(0, 4) + '••••' + clean.slice(-4);
+  }
+
+  function isSimulationToken(tokenOrHint) {
+    const val = String(tokenOrHint || '').trim().toUpperCase();
+    return val.startsWith('MOCK') || val.startsWith('TEST') || val.startsWith('DEMO');
+  }
+
+  function isSimulationAccount(acc) {
+    if (!acc) return false;
+    if (typeof acc.is_simulation === 'boolean') return acc.is_simulation;
+    return isSimulationToken(acc.token_hint);
+  }
+
+  function backupKeyForWorkspace(workspaceId) {
+    return 'athar_accounts_backup_' + String(workspaceId || 'default');
+  }
+
+  function saveAccountsBackup(workspaceId, accounts) {
+    if (!Array.isArray(accounts)) return;
+    const sanitized = accounts.map((acc) => ({
+      id: acc.id,
+      workspace_id: acc.workspace_id || workspaceId,
+      platform: acc.platform || 'facebook',
+      page_id: acc.page_id,
+      page_name: acc.page_name || 'أثر طيب - لا ينقطع',
+      token_hint: acc.token_hint || 'EAA••••',
+      is_simulation: isSimulationAccount(acc),
+      connection_status: acc.connection_status || 'connected',
+      saved_locally_at: new Date().toISOString()
+    }));
+    localStorage.setItem(backupKeyForWorkspace(workspaceId), JSON.stringify(sanitized));
+  }
+
+  function loadAccountsBackup(workspaceId) {
+    try {
+      const raw = localStorage.getItem(backupKeyForWorkspace(workspaceId));
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed) ? parsed : null;
+    } catch {
+      return null;
+    }
+  }
+
   global.AtharApi = {
     DEFAULT_API_BASE,
     normalizeApiBase,
@@ -225,6 +274,11 @@
     hasLiveSession,
     onUnauthorized,
     request,
+    maskTokenHint,
+    isSimulationToken,
+    isSimulationAccount,
+    saveAccountsBackup,
+    loadAccountsBackup,
     demoState
   };
 })(window);

@@ -443,52 +443,592 @@
     redraw();
   }
 
+  // State for Scheduler page form & test-post panel
+  let schedulerEditPageId = null;
+  let schedulerTestResult = null;
+  const memoryDraftTokens = {};
+
   async function renderScheduler() {
     const demo = window.AtharApi.demoState;
+    const isLive = window.AtharApi.hasLiveSession();
     let accRes;
     let schedRes;
+
     try {
-      [accRes, schedRes] = await Promise.all([
-        fetchLiveOrDemo('/api/v1/workspaces/' + activeWorkspaceId + '/social-accounts', { accounts: demo.accounts }),
-        fetchLiveOrDemo('/api/v1/workspaces/' + activeWorkspaceId + '/schedules', { schedules: demo.schedules })
-      ]);
+      if (isLive) {
+        [accRes, schedRes] = await Promise.all([
+          window.AtharApi.request('/api/v1/workspaces/' + activeWorkspaceId + '/social-accounts'),
+          window.AtharApi.request('/api/v1/workspaces/' + activeWorkspaceId + '/schedules')
+        ]);
+        window.AtharApi.saveAccountsBackup(activeWorkspaceId, accRes.accounts || []);
+      } else {
+        const backupAccounts = window.AtharApi.loadAccountsBackup(activeWorkspaceId);
+        accRes = { accounts: backupAccounts && backupAccounts.length > 0 ? backupAccounts : demo.accounts };
+        schedRes = { schedules: demo.schedules };
+      }
     } catch (err) {
-      showToast(err.message || 'تعذر تحميل بيانات الجدولة', true);
-      syncAuthUI();
-      return;
+      const backupAccounts = window.AtharApi.loadAccountsBackup(activeWorkspaceId);
+      if (backupAccounts) {
+        accRes = { accounts: backupAccounts };
+        schedRes = { schedules: demo.schedules };
+        showToast('تعذر الاتصال بالخادم، تم عرض النسخة الاحتياطية المحلية: ' + (err.message || ''), true);
+      } else {
+        showToast(err.message || 'تعذر تحميل بيانات الصفحات والجدولة', true);
+        syncAuthUI();
+        return;
+      }
     }
 
+    const accounts = accRes.accounts || [];
+    const schedules = schedRes.schedules || [];
     const wrap = el('div', 'form-stack');
-    const accCard = el('section', 'card form-stack');
-    accCard.appendChild(el('h3', '', 'الصفحات المرتبطة'));
-    (accRes.accounts || []).forEach((a) => {
-      accCard.appendChild(el('div', 'meta-text', a.page_name + ' (' + a.platform + ') · ' + a.token_hint));
+
+    // 1. Top Grid: Connect/Edit Page Form + Direct Test Post Panel
+    const topGrid = el('div', 'split-grid');
+
+    // --- 1A. Connect / Edit Real Page Form ---
+    const formCard = el('section', 'card form-stack');
+    const formHead = el('div', 'modal-head');
+    formHead.style.marginBottom = '0';
+    const formTitle = el(
+      'h3',
+      '',
+      schedulerEditPageId
+        ? 'تعديل بيانات الصفحة والرمز'
+        : 'ربط وحفظ صفحة فيسبوك (Meta Graph API v21.0)'
+    );
+    formHead.appendChild(formTitle);
+    if (schedulerEditPageId) {
+      const cancelEditBtn = el('button', 'btn btn-secondary btn-sm', 'إلغاء التعديل');
+      cancelEditBtn.type = 'button';
+      cancelEditBtn.addEventListener('click', () => {
+        schedulerEditPageId = null;
+        renderScheduler();
+      });
+      formHead.appendChild(cancelEditBtn);
+    }
+    formCard.appendChild(formHead);
+    formCard.appendChild(
+      el(
+        'p',
+        'meta-text',
+        'أدخل معرّف الصفحة الرقمي ورمز الوصول الممدد (Extended Page Access Token). يُشفر الرمز على الخادم ولا يُعرض كاملاً بعد الحفظ.'
+      )
+    );
+
+    const connectForm = el('form', 'form-stack');
+    const row1 = el('div', 'field-grid-2');
+
+    const platWrap = el('div', 'form-stack');
+    platWrap.style.gap = '6px';
+    platWrap.appendChild(el('label', 'field-label', 'المنصة'));
+    const platformSelect = el('select', 'select');
+    [
+      ['facebook', 'فيسبوك (Facebook)'],
+      ['instagram', 'إنستغرام (Instagram)']
+    ].forEach(([val, lbl]) => {
+      const opt = el('option', '', lbl);
+      opt.value = val;
+      platformSelect.appendChild(opt);
     });
+    platformSelect.value = 'facebook';
+    platWrap.appendChild(platformSelect);
+
+    const pidWrap = el('div', 'form-stack');
+    pidWrap.style.gap = '6px';
+    pidWrap.appendChild(el('label', 'field-label', 'معرّف الصفحة الرقمي (Page ID)'));
+    const pageIdInput = el('input', 'input ltr mono');
+    pageIdInput.type = 'text';
+    pageIdInput.required = true;
+    pageIdInput.placeholder = 'مثال: 104829103847100';
+    pidWrap.appendChild(pageIdInput);
+
+    row1.append(platWrap, pidWrap);
+
+    const nameWrap = el('div', 'form-stack');
+    nameWrap.style.gap = '6px';
+    nameWrap.appendChild(el('label', 'field-label', 'اسم الصفحة (اختياري — الافتراضي: أثر طيب - لا ينقطع)'));
+    const pageNameInput = el('input', 'input');
+    pageNameInput.type = 'text';
+    pageNameInput.placeholder = 'أثر طيب - لا ينقطع';
+    nameWrap.appendChild(pageNameInput);
+
+    const tokenWrap = el('div', 'form-stack');
+    tokenWrap.style.gap = '6px';
+    tokenWrap.appendChild(el('label', 'field-label', 'رمز الوصول الممدد (Extended Page Access Token)'));
+    const tokenGroup = el('div', 'input-group');
+    const tokenInput = el('input', 'input ltr mono');
+    tokenInput.type = 'password';
+    tokenInput.required = true;
+    tokenInput.minLength = 8;
+    tokenInput.placeholder = 'EAA... (أو رمز ممدد لصفحة فيسبوك)';
+
+    const toggleTokenBtn = el('button', 'btn btn-secondary btn-sm', 'إظهار');
+    toggleTokenBtn.type = 'button';
+    toggleTokenBtn.addEventListener('click', () => {
+      const isHidden = tokenInput.type === 'password';
+      tokenInput.type = isHidden ? 'text' : 'password';
+      toggleTokenBtn.textContent = isHidden ? 'إخفاء' : 'إظهار';
+    });
+    tokenGroup.append(tokenInput, toggleTokenBtn);
+    tokenWrap.appendChild(tokenGroup);
+
+    const savePageBtn = el('button', 'btn btn-primary', 'ربط وحفظ الصفحة');
+    savePageBtn.type = 'submit';
+
+    connectForm.append(row1, nameWrap, tokenWrap, savePageBtn);
+
+    // Pre-fill form if editing an existing page
+    if (schedulerEditPageId) {
+      const targetAcc = accounts.find((a) => a.id === schedulerEditPageId || a.page_id === schedulerEditPageId);
+      if (targetAcc) {
+        platformSelect.value = targetAcc.platform || 'facebook';
+        pageIdInput.value = targetAcc.page_id || '';
+        pageNameInput.value = targetAcc.page_name || 'أثر طيب - لا ينقطع';
+      }
+    }
+
+    connectForm.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const cleanPageId = pageIdInput.value.trim();
+      const cleanPageName = pageNameInput.value.trim() || 'أثر طيب - لا ينقطع';
+      const cleanToken = tokenInput.value.trim();
+      const cleanPlatform = platformSelect.value || 'facebook';
+
+      if (!cleanPageId || cleanToken.length < 8) {
+        showToast('يرجى إدخال معرّف الصفحة الرقمي ورمز الوصول الممدد', true);
+        return;
+      }
+
+      savePageBtn.disabled = true;
+      try {
+        if (window.AtharApi.hasLiveSession()) {
+          const res = await window.AtharApi.request(
+            '/api/v1/workspaces/' + activeWorkspaceId + '/social-accounts',
+            {
+              method: 'POST',
+              body: JSON.stringify({
+                platform: cleanPlatform,
+                page_id: cleanPageId,
+                page_name: cleanPageName,
+                access_token: cleanToken
+              })
+            }
+          );
+          const savedAcc = res.account || {};
+          memoryDraftTokens[cleanPageId] = cleanToken;
+          const updatedList = accounts.filter(
+            (a) => !(a.page_id === cleanPageId && a.platform === cleanPlatform)
+          );
+          updatedList.unshift({
+            id: savedAcc.id || cleanPageId,
+            workspace_id: activeWorkspaceId,
+            platform: cleanPlatform,
+            page_id: cleanPageId,
+            page_name: savedAcc.page_name || cleanPageName,
+            token_hint: savedAcc.token_hint || window.AtharApi.maskTokenHint(cleanToken),
+            is_simulation: window.AtharApi.isSimulationToken(cleanToken),
+            connection_status: 'connected'
+          });
+          window.AtharApi.saveAccountsBackup(activeWorkspaceId, updatedList);
+          showToast(
+            'تم حفظ الرمز بنجاح (' +
+              (savedAcc.token_hint || window.AtharApi.maskTokenHint(cleanToken)) +
+              ') وربط الصفحة بالخادم السحابي'
+          );
+        } else {
+          // Local backup storage (masked hint only in storage)
+          const hint = window.AtharApi.maskTokenHint(cleanToken);
+          const isSim = window.AtharApi.isSimulationToken(cleanToken);
+          memoryDraftTokens[cleanPageId] = cleanToken;
+          const existingIdx = demo.accounts.findIndex(
+            (a) => a.page_id === cleanPageId && a.platform === cleanPlatform
+          );
+          const newAcc = {
+            id: existingIdx >= 0 ? demo.accounts[existingIdx].id : 'acc-' + Date.now(),
+            workspace_id: activeWorkspaceId,
+            platform: cleanPlatform,
+            page_id: cleanPageId,
+            page_name: cleanPageName,
+            token_hint: hint,
+            is_simulation: isSim,
+            connection_status: 'connected'
+          };
+          if (existingIdx >= 0) {
+            demo.accounts[existingIdx] = newAcc;
+          } else {
+            demo.accounts.unshift(newAcc);
+          }
+          window.AtharApi.saveAccountsBackup(activeWorkspaceId, demo.accounts);
+          showToast('تم حفظ الرمز بنجاح في التخزين المحلي الاحتياطي (' + hint + ')');
+        }
+
+        schedulerEditPageId = null;
+        tokenInput.value = '';
+        await renderScheduler();
+      } catch (err) {
+        showToast(err.message || 'تعذر ربط وحفظ الصفحة', true);
+      } finally {
+        savePageBtn.disabled = false;
+      }
+    });
+
+    formCard.appendChild(connectForm);
+
+    // --- 1B. Direct Live Test Post Panel ---
+    const testCard = el('section', 'card form-stack');
+    testCard.appendChild(el('h3', '', 'اختبار منشور تجريبي مباشر'));
+    testCard.appendChild(
+      el(
+        'p',
+        'meta-text',
+        'يرسل طلباً فورياً إلى الخادم لاختبار النشر على صفحة «أثر طيب - لا ينقطع» وعرض نتيجة الاستجابة ومعرّف المنشور.'
+      )
+    );
+
+    const testTargetWrap = el('div', 'form-stack');
+    testTargetWrap.style.gap = '6px';
+    testTargetWrap.appendChild(el('label', 'field-label', 'الصفحة المستهدفة للاختبار'));
+    const testAccountSelect = el('select', 'select');
+    if (accounts.length === 0) {
+      const opt = el('option', '', 'استخدام البيانات المدخلة في النموذج المجاور');
+      opt.value = '__draft__';
+      testAccountSelect.appendChild(opt);
+    } else {
+      accounts.forEach((acc) => {
+        const modeText = window.AtharApi.isSimulationAccount(acc) ? 'محاكاة' : 'حقيقي';
+        const opt = el(
+          'option',
+          '',
+          (acc.page_name || 'أثر طيب - لا ينقطع') + ' (' + acc.page_id + ' · ' + modeText + ')'
+        );
+        opt.value = acc.id;
+        testAccountSelect.appendChild(opt);
+      });
+      const draftOpt = el('option', '', 'استخدام المعرّف والرمز المدخلين في النموذج');
+      draftOpt.value = '__draft__';
+      testAccountSelect.appendChild(draftOpt);
+    }
+    testTargetWrap.appendChild(testAccountSelect);
+
+    const testMsgWrap = el('div', 'form-stack');
+    testMsgWrap.style.gap = '6px';
+    testMsgWrap.appendChild(el('label', 'field-label', 'نص المنشور التجريبي'));
+    const testMessageInput = el('textarea', 'textarea');
+    testMessageInput.rows = 3;
+    testMessageInput.value = 'أثر طيب - لا ينقطع: رسالة اختبار النشر الآلي عبر منصة أثر';
+    testMsgWrap.appendChild(testMessageInput);
+
+    const runTestPostBtn = el('button', 'btn btn-amber', 'اختبار منشور تجريبي مباشر');
+    runTestPostBtn.type = 'button';
+
+    async function executeDirectTestPost(targetAccountId) {
+      const cleanMsg = testMessageInput.value.trim() || 'أثر طيب - لا ينقطع: رسالة اختبار النشر الآلي عبر منصة أثر';
+      const draftPageId = pageIdInput.value.trim();
+      const draftToken = tokenInput.value.trim();
+      const useDraft = targetAccountId === '__draft__' || !targetAccountId;
+      const selectedAcc = !useDraft ? accounts.find((a) => a.id === targetAccountId) : null;
+
+      if (useDraft && (!draftPageId || !draftToken)) {
+        schedulerTestResult = {
+          ok: false,
+          status_code: 400,
+          mode: 'validation',
+          post_id: '',
+          message: 'يرجى اختيار صفحة محفوظة أو إدخال معرّف الصفحة ورمز الوصول في النموذج أولاً.'
+        };
+        renderScheduler();
+        return;
+      }
+
+      runTestPostBtn.disabled = true;
+      try {
+        if (window.AtharApi.hasLiveSession()) {
+          let payload = {
+            message: cleanMsg,
+            platform: selectedAcc ? selectedAcc.platform : platformSelect.value || 'facebook'
+          };
+          if (selectedAcc) {
+            payload.account_id = selectedAcc.id;
+            payload.page_id = selectedAcc.page_id;
+          } else {
+            payload.page_id = draftPageId;
+            payload.access_token = draftToken;
+          }
+
+          try {
+            const res = await window.AtharApi.request(
+              '/api/v1/workspaces/' + activeWorkspaceId + '/social-accounts/test-post',
+              {
+                method: 'POST',
+                body: JSON.stringify(payload)
+              }
+            );
+            schedulerTestResult = {
+              ok: Boolean(res.ok),
+              status_code: res.status_code || (res.ok ? 200 : 400),
+              mode: res.mode || 'live_meta',
+              post_id: res.post_id || res.id || '',
+              message: res.message || (res.ok ? 'تم تنفيذ الاختبار بنجاح' : 'فشل الاختبار')
+            };
+          } catch (primaryErr) {
+            // Compatibility fallback if the deployed Render backend does not yet expose /test-post
+            if (selectedAcc && /404|Not Found/i.test(primaryErr.message || '')) {
+              const testRes = await window.AtharApi.request(
+                '/api/v1/workspaces/' + activeWorkspaceId + '/social-accounts/' + selectedAcc.id + '/test',
+                { method: 'POST' }
+              );
+              const schedExec = await window.AtharApi.request(
+                '/api/v1/workspaces/' + activeWorkspaceId + '/schedules',
+                {
+                  method: 'POST',
+                  body: JSON.stringify({
+                    social_account_id: selectedAcc.id,
+                    recurrence_rule: 'once',
+                    publish_now: true
+                  })
+                }
+              );
+              const execInfo = schedExec.execution || {};
+              schedulerTestResult = {
+                ok: Boolean(execInfo.success ?? testRes.ok),
+                status_code: execInfo.success ? 200 : 400,
+                mode: testRes.mode || 'live_meta',
+                post_id: execInfo.post_id || '',
+                message: execInfo.message || testRes.message || 'تم فحص الصفحة وتنفيذ النشر الفوري'
+              };
+            } else {
+              throw primaryErr;
+            }
+          }
+        } else {
+          // Local / offline backup mode test
+          const tokenCandidate = useDraft
+            ? draftToken
+            : memoryDraftTokens[selectedAcc ? selectedAcc.page_id : ''] || (selectedAcc ? selectedAcc.token_hint : '');
+          const pid = selectedAcc ? selectedAcc.page_id : draftPageId;
+          const isSim = window.AtharApi.isSimulationToken(tokenCandidate);
+          schedulerTestResult = {
+            ok: true,
+            status_code: 200,
+            mode: isSim ? 'simulation' : 'offline_backup',
+            post_id: pid + '_' + String(Date.now()).slice(-8),
+            message: isSim
+              ? 'نجاح في وضع المحاكاة المحلي (سجّل الدخول للاتصال بالخادم السحابي ونشر المنشور فعلياً على فيسبوك).'
+              : 'تم التحقق من البيانات محلياً؛ يرجى تسجيل الدخول على الخادم السحابي لإرسال المنشور الفعلي إلى فيسبوك.'
+          };
+        }
+      } catch (err) {
+        schedulerTestResult = {
+          ok: false,
+          status_code: 400,
+          mode: 'error',
+          post_id: '',
+          message: err.message || 'حدث خطأ أثناء تنفيذ المنشور التجريبي'
+        };
+      } finally {
+        runTestPostBtn.disabled = false;
+        await renderScheduler();
+      }
+    }
+
+    runTestPostBtn.addEventListener('click', () => executeDirectTestPost(testAccountSelect.value));
+
+    testCard.append(testTargetWrap, testMsgWrap, runTestPostBtn);
+
+    // Server Response Box
+    if (schedulerTestResult) {
+      const box = el(
+        'div',
+        'response-box ' + (schedulerTestResult.ok ? 'is-success' : 'is-error')
+      );
+      const modeDesc =
+        schedulerTestResult.mode === 'simulation'
+          ? 'وضع المحاكاة'
+          : schedulerTestResult.mode === 'live_meta'
+            ? 'نشر فعلي عبر Meta Graph API'
+            : 'معاينة محلية';
+      box.appendChild(
+        el(
+          'strong',
+          '',
+          'حالة الطلب: ' +
+            (schedulerTestResult.ok ? 'نجاح' : 'خطأ') +
+            ' (رمز الاستجابة: ' +
+            (schedulerTestResult.status_code || (schedulerTestResult.ok ? 200 : 400)) +
+            ') · ' +
+            modeDesc
+        )
+      );
+      box.appendChild(el('div', '', 'رسالة الخادم: ' + schedulerTestResult.message));
+      if (schedulerTestResult.post_id) {
+        box.appendChild(el('div', 'mono', 'معرّف المنشور (post_id): ' + schedulerTestResult.post_id));
+      }
+      testCard.appendChild(box);
+    }
+
+    topGrid.append(formCard, testCard);
+    wrap.appendChild(topGrid);
+
+    // 2. Connected Pages List
+    const accCard = el('section', 'card form-stack');
+    accCard.appendChild(el('h3', '', 'الصفحات المرتبطة (' + accounts.length + ')'));
+
+    if (accounts.length === 0) {
+      accCard.appendChild(
+        el('p', 'meta-text', 'لا توجد صفحات مرتبطة حالياً. أضف معرّف الصفحة ورمز الوصول من النموذج أعلاه.')
+      );
+    } else {
+      const accList = el('div', 'account-list');
+      accounts.forEach((acc) => {
+        const isSim = window.AtharApi.isSimulationAccount(acc);
+        const card = el('div', 'account-card');
+
+        const head = el('div', 'account-card-head');
+        const info = el('div', 'form-stack');
+        info.style.gap = '4px';
+        info.appendChild(el('h4', 'account-title', acc.page_name || 'أثر طيب - لا ينقطع'));
+        info.appendChild(
+          el(
+            'div',
+            'meta-text mono',
+            (acc.platform || 'facebook') +
+              ' · Page ID: ' +
+              acc.page_id +
+              ' · تم حفظ الرمز بنجاح (' +
+              (acc.token_hint || 'EAA••••') +
+              ')'
+          )
+        );
+
+        const stateLabel = el(
+          'span',
+          isSim ? 'mode-mock' : 'mode-real',
+          isSim ? 'وضع المحاكاة (MOCK)' : 'مرتبط حقيقي · جاهز للنشر'
+        );
+
+        head.append(info, stateLabel);
+        card.appendChild(head);
+
+        const actions = el('div', 'btn-row');
+
+        const directTestBtn = el('button', 'btn btn-primary btn-sm', 'اختبار منشور تجريبي مباشر');
+        directTestBtn.type = 'button';
+        directTestBtn.addEventListener('click', () => executeDirectTestPost(acc.id));
+
+        const editBtn = el('button', 'btn btn-secondary btn-sm', 'تعديل الرمز/المعرّف');
+        editBtn.type = 'button';
+        editBtn.addEventListener('click', () => {
+          schedulerEditPageId = acc.id || acc.page_id;
+          renderScheduler();
+          window.scrollTo({ top: 0, behavior: 'smooth' });
+        });
+
+        const toggleModeBtn = el(
+          'button',
+          'btn btn-secondary btn-sm',
+          isSim ? 'تبديل إلى حقيقي' : 'تبديل وضع المحاكاة/الحقيقي'
+        );
+        toggleModeBtn.type = 'button';
+        toggleModeBtn.addEventListener('click', async () => {
+          if (isSim) {
+            schedulerEditPageId = acc.id || acc.page_id;
+            showToast('أدخل رمز الوصول الممدد الحقيقي (EAA...) في النموذج ثم اضغط «ربط وحفظ الصفحة»');
+            await renderScheduler();
+            window.scrollTo({ top: 0, behavior: 'smooth' });
+            return;
+          }
+
+          toggleModeBtn.disabled = true;
+          const mockToken = 'MOCK_META_PAGE_TOKEN_ATHAR';
+          try {
+            if (window.AtharApi.hasLiveSession()) {
+              await window.AtharApi.request(
+                '/api/v1/workspaces/' + activeWorkspaceId + '/social-accounts',
+                {
+                  method: 'POST',
+                  body: JSON.stringify({
+                    platform: acc.platform || 'facebook',
+                    page_id: acc.page_id,
+                    page_name: acc.page_name || 'أثر طيب - لا ينقطع',
+                    access_token: mockToken
+                  })
+                }
+              );
+            } else {
+              acc.token_hint = window.AtharApi.maskTokenHint(mockToken);
+              acc.is_simulation = true;
+              window.AtharApi.saveAccountsBackup(activeWorkspaceId, accounts);
+            }
+            showToast('تم تبديل الصفحة إلى وضع المحاكاة الآمن (MOCK)');
+            await renderScheduler();
+          } catch (err) {
+            showToast(err.message || 'تعذر تبديل وضع الصفحة', true);
+          } finally {
+            toggleModeBtn.disabled = false;
+          }
+        });
+
+        const deleteBtn = el('button', 'btn btn-danger btn-sm', 'حذف');
+        deleteBtn.type = 'button';
+        deleteBtn.addEventListener('click', async () => {
+          deleteBtn.disabled = true;
+          try {
+            if (window.AtharApi.hasLiveSession()) {
+              await window.AtharApi.request(
+                '/api/v1/workspaces/' + activeWorkspaceId + '/social-accounts/' + acc.id,
+                { method: 'DELETE' }
+              );
+            }
+            const remaining = accounts.filter((a) => a.id !== acc.id);
+            demo.accounts = remaining;
+            window.AtharApi.saveAccountsBackup(activeWorkspaceId, remaining);
+            showToast('تم حذف الصفحة وفصلها بنجاح');
+            await renderScheduler();
+          } catch (err) {
+            showToast(err.message || 'تعذر حذف الصفحة', true);
+          } finally {
+            deleteBtn.disabled = false;
+          }
+        });
+
+        actions.append(directTestBtn, editBtn, toggleModeBtn, deleteBtn);
+        card.appendChild(actions);
+        accList.appendChild(card);
+      });
+      accCard.appendChild(accList);
+    }
     wrap.appendChild(accCard);
 
+    // 3. Automated Publish Queue Table
     const schedCard = el('section', 'card form-stack');
     schedCard.appendChild(el('h3', '', 'طابور النشر الآلي'));
-    const tbl = el('table', 'table');
-    const thead = el('thead');
-    const hrow = el('tr');
-    ['المحتوى', 'الصفحة', 'التكرار', 'الحالة'].forEach((h) => hrow.appendChild(el('th', '', h)));
-    thead.appendChild(hrow);
-    tbl.appendChild(thead);
+    if (schedules.length === 0) {
+      schedCard.appendChild(el('p', 'meta-text', 'لا توجد مهام مجدولة حالياً.'));
+    } else {
+      const tbl = el('table', 'table');
+      const thead = el('thead');
+      const hrow = el('tr');
+      ['المحتوى', 'الصفحة', 'التكرار', 'الحالة'].forEach((h) => hrow.appendChild(el('th', '', h)));
+      thead.appendChild(hrow);
+      tbl.appendChild(thead);
 
-    const tbody = el('tbody');
-    (schedRes.schedules || []).forEach((s) => {
-      const tr = el('tr');
-      tr.append(
-        el('td', '', s.content_title || 'تلقائي'),
-        el('td', '', s.page_name || '—'),
-        el('td', '', s.recurrence_rule),
-        el('td', '', s.status)
-      );
-      tbody.appendChild(tr);
-    });
-    tbl.appendChild(tbody);
-    schedCard.appendChild(tbl);
+      const tbody = el('tbody');
+      schedules.forEach((s) => {
+        const tr = el('tr');
+        tr.append(
+          el('td', '', s.content_title || 'اختيار ذكي تلقائي'),
+          el('td', '', s.page_name || '—'),
+          el('td', '', s.recurrence_rule),
+          el('td', '', s.status)
+        );
+        tbody.appendChild(tr);
+      });
+      tbl.appendChild(tbody);
+      schedCard.appendChild(tbl);
+    }
     wrap.appendChild(schedCard);
+
     viewport.replaceChildren(wrap);
   }
 

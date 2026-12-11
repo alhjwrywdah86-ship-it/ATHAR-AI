@@ -96,8 +96,16 @@ class CardCreateRequest(BaseModel):
 class SocialConnectRequest(BaseModel):
     platform: str = "facebook"
     page_id: str = Field(min_length=2)
-    page_name: str = Field(min_length=2)
+    page_name: str = ""
     access_token: str = Field(min_length=8)
+
+
+class SocialTestPostRequest(BaseModel):
+    account_id: Optional[str] = None
+    platform: str = "facebook"
+    page_id: str = ""
+    access_token: str = ""
+    message: str = "أثر طيب - لا ينقطع: رسالة اختبار النشر الآلي عبر منصة أثر"
 
 
 class ScheduleCreateRequest(BaseModel):
@@ -620,8 +628,11 @@ def list_social_accounts(ws: Workspace = Depends(get_owned_workspace), db: Sessi
     rows = db.query(SocialAccount).filter(SocialAccount.workspace_id == ws.id).all()
     result = []
     for row in rows:
+        is_sim = False
         try:
-            hint = mask_token_hint(decrypt_social_token(row.encrypted_access_token))
+            plain = decrypt_social_token(row.encrypted_access_token)
+            hint = mask_token_hint(plain)
+            is_sim = plain.startswith(("MOCK_", "TEST_", "DEMO_"))
         except Exception:
             hint = "••••••••"
         result.append(
@@ -632,6 +643,7 @@ def list_social_accounts(ws: Workspace = Depends(get_owned_workspace), db: Sessi
                 "page_id": row.page_id,
                 "page_name": row.page_name,
                 "token_hint": hint,
+                "is_simulation": is_sim,
                 "token_expires_at": row.token_expires_at,
                 "connection_status": row.connection_status,
                 "created_at": row.created_at,
@@ -646,30 +658,46 @@ def connect_social_account(
     ws: Workspace = Depends(get_owned_workspace),
     db: Session = Depends(get_db),
 ):
-    encrypted = encrypt_social_token(payload.access_token.strip())
+    clean_token = payload.access_token.strip()
+    clean_page_id = payload.page_id.strip()
+    clean_page_name = payload.page_name.strip() or "أثر طيب - لا ينقطع"
+    is_sim = clean_token.startswith(("MOCK_", "TEST_", "DEMO_"))
+    hint = mask_token_hint(clean_token)
+    encrypted = encrypt_social_token(clean_token)
     expires = datetime.now(timezone.utc) + timedelta(days=60)
     existing = (
         db.query(SocialAccount)
         .filter(
             SocialAccount.workspace_id == ws.id,
             SocialAccount.platform == payload.platform,
-            SocialAccount.page_id == payload.page_id.strip(),
+            SocialAccount.page_id == clean_page_id,
         )
         .first()
     )
     if existing:
-        existing.page_name = payload.page_name.strip()
+        existing.page_name = clean_page_name
         existing.encrypted_access_token = encrypted
         existing.token_expires_at = expires
         existing.connection_status = "connected"
         db.commit()
-        return {"account": {"id": existing.id, "page_name": existing.page_name, "connection_status": "connected"}}
+        return {
+            "account": {
+                "id": existing.id,
+                "workspace_id": ws.id,
+                "platform": existing.platform,
+                "page_id": existing.page_id,
+                "page_name": existing.page_name,
+                "token_hint": hint,
+                "is_simulation": is_sim,
+                "connection_status": "connected",
+            }
+        }
 
     acc = SocialAccount(
         workspace_id=ws.id,
         platform=payload.platform,
-        page_id=payload.page_id.strip(),
-        page_name=payload.page_name.strip(),
+        page_id=clean_page_id,
+        page_name=clean_page_name,
         encrypted_access_token=encrypted,
         token_expires_at=expires,
         connection_status="connected",
@@ -677,7 +705,97 @@ def connect_social_account(
     db.add(acc)
     db.commit()
     db.refresh(acc)
-    return {"account": {"id": acc.id, "page_name": acc.page_name, "connection_status": acc.connection_status}}
+    return {
+        "account": {
+            "id": acc.id,
+            "workspace_id": ws.id,
+            "platform": acc.platform,
+            "page_id": acc.page_id,
+            "page_name": acc.page_name,
+            "token_hint": hint,
+            "is_simulation": is_sim,
+            "connection_status": acc.connection_status,
+        }
+    }
+
+
+@router.post("/workspaces/{workspace_id}/social-accounts/test-post")
+async def test_direct_post(
+    payload: SocialTestPostRequest,
+    ws: Workspace = Depends(get_owned_workspace),
+    db: Session = Depends(get_db),
+):
+    target_page_id = payload.page_id.strip()
+    plain_token = payload.access_token.strip()
+    acc: Optional[SocialAccount] = None
+
+    if payload.account_id:
+        acc = (
+            db.query(SocialAccount)
+            .filter(SocialAccount.id == payload.account_id, SocialAccount.workspace_id == ws.id)
+            .first()
+        )
+        if not acc:
+            raise HTTPException(status_code=404, detail="الصفحة المحددة غير موجودة")
+        if not target_page_id:
+            target_page_id = acc.page_id
+        if not plain_token:
+            plain_token = decrypt_social_token(acc.encrypted_access_token)
+
+    if not target_page_id or not plain_token:
+        raise HTTPException(status_code=400, detail="يرجى تحديد معرّف الصفحة ورمز الوصول أولاً")
+
+    clean_message = (payload.message or "").strip() or "أثر طيب - لا ينقطع: رسالة اختبار النشر الآلي عبر منصة أثر"
+
+    if plain_token.startswith(("MOCK_", "TEST_", "DEMO_")):
+        sim_post_id = f"{target_page_id}_{int(datetime.now(timezone.utc).timestamp())}"
+        return {
+            "ok": True,
+            "mode": "simulation",
+            "status_code": 200,
+            "post_id": sim_post_id,
+            "message": "تم تنفيذ المنشور التجريبي بنجاح في وضع المحاكاة الآمنة",
+        }
+
+    settings = get_settings()
+    async with httpx.AsyncClient(timeout=20.0) as client:
+        resp = await client.post(
+            f"https://graph.facebook.com/{settings.META_GRAPH_API_VERSION}/{target_page_id}/feed",
+            data={"message": clean_message, "access_token": plain_token},
+        )
+        data = resp.json()
+        if resp.status_code >= 400 or "error" in data:
+            if acc:
+                acc.connection_status = "expired"
+                db.commit()
+            err_msg = data.get("error", {}).get("message", f"فشل النشر المباشر (HTTP {resp.status_code})")
+            return {
+                "ok": False,
+                "mode": "live_meta",
+                "status_code": resp.status_code,
+                "post_id": "",
+                "message": err_msg,
+            }
+        if acc:
+            acc.connection_status = "connected"
+            db.add(
+                PublishLog(
+                    workspace_id=ws.id,
+                    schedule_id=None,
+                    social_account_id=acc.id,
+                    platform_post_id=data.get("id") or "",
+                    status="success",
+                    published_at=datetime.now(timezone.utc),
+                )
+            )
+            db.commit()
+        return {
+            "ok": True,
+            "mode": "live_meta",
+            "status_code": resp.status_code,
+            "post_id": data.get("id") or "",
+            "message": "تم نشر المنشور التجريبي بنجاح مباشرة على صفحة فيسبوك",
+        }
 
 
 @router.post("/workspaces/{workspace_id}/social-accounts/{account_id}/test")
