@@ -7,6 +7,7 @@ export type RecurrenceRule =
   | 'once'
   | 'daily'
   | 'weekly'
+  | 'morning_adhkar'
   | 'fajr_adhkar'
   | 'evening_adhkar'
   | 'friday_special';
@@ -86,8 +87,10 @@ export interface ScheduleItem {
   workspace_id: string;
   content_id: string | null;
   content_title?: string;
+  content_category?: ContentCategory;
   content_verification_status?: VerificationStatus;
   social_account_id: string;
+  page_id?: string;
   page_name?: string;
   platform?: string;
   card_design_id: string | null;
@@ -159,7 +162,8 @@ export const RECURRENCE_LABELS: Record<RecurrenceRule, string> = {
   once: 'مرة واحدة',
   daily: 'نشر يومي',
   weekly: 'نشر أسبوعي',
-  fajr_adhkar: 'أذكار الصباح (يومي)',
+  morning_adhkar: 'أذكار الصباح (يومي)',
+  fajr_adhkar: 'أذكار الفجر (يومي)',
   evening_adhkar: 'أذكار المساء (يومي)',
   friday_special: 'سنن يوم الجمعة (أسبوعي)'
 };

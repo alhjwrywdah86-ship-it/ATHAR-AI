@@ -6,6 +6,10 @@
   const WORKSPACES_STORAGE_KEY = 'athar_workspaces';
   const ACTIVE_WORKSPACE_STORAGE_KEY = 'athar_active_workspace_id';
 
+  const REAL_PILOT_PAGE_ID = '1451526404715614';
+  const REAL_PILOT_PAGE_NAME = 'أثر طيب - لا ينقطع';
+  const LEGACY_DEMO_PAGE_ID = '104829103847100';
+
   const demoState = {
     workspace: {
       id: 'demo-pilot-ws',
@@ -61,17 +65,22 @@
       {
         id: 's1',
         platform: 'facebook',
-        page_id: '104829103847100',
-        page_name: 'أثر طيب | لا ينقطع (وضع المحاكاة)',
-        token_hint: 'MOCK••••PILOT',
-        connection_status: 'connected'
+        page_id: REAL_PILOT_PAGE_ID,
+        page_name: REAL_PILOT_PAGE_NAME,
+        token_hint: 'بانتظار إدخال الرمز الممدد',
+        is_simulation: false,
+        connection_status: 'disconnected'
       }
     ],
     schedules: [
       {
         id: 'sch1',
+        content_id: 'c3',
         content_title: 'دعاء للفقيد بالمغفرة والرحمة',
-        page_name: 'أثر طيب | لا ينقطع',
+        social_account_id: 's1',
+        page_id: REAL_PILOT_PAGE_ID,
+        page_name: REAL_PILOT_PAGE_NAME,
+        platform: 'facebook',
         recurrence_rule: 'evening_adhkar',
         scheduled_for: new Date(Date.now() + 3600000).toISOString(),
         status: 'pending'
@@ -81,9 +90,10 @@
       {
         id: 'log1',
         published_at: new Date(Date.now() - 7200000).toISOString(),
-        page_name: 'أثر طيب | لا ينقطع',
+        page_id: REAL_PILOT_PAGE_ID,
+        page_name: REAL_PILOT_PAGE_NAME,
         status: 'success',
-        platform_post_id: '104829103847100_98234101'
+        platform_post_id: REAL_PILOT_PAGE_ID + '_98234101'
       }
     ]
   };
@@ -229,23 +239,53 @@
     return isSimulationToken(acc.token_hint);
   }
 
+  function sanitizeAccountRecords(accounts, workspaceId) {
+    if (!Array.isArray(accounts)) return [];
+    const hasRealPilot = accounts.some((a) => String(a.page_id || '') === REAL_PILOT_PAGE_ID);
+    const cleaned = [];
+    const seen = new Set();
+
+    accounts.forEach((acc) => {
+      if (!acc) return;
+      let pid = String(acc.page_id || '').trim();
+      let pname = String(acc.page_name || '').trim();
+      if (pid === LEGACY_DEMO_PAGE_ID) {
+        if (hasRealPilot) return;
+        pid = REAL_PILOT_PAGE_ID;
+        pname = REAL_PILOT_PAGE_NAME;
+      }
+      if (!pname || pname.indexOf('وضع المحاكاة') !== -1) {
+        pname = REAL_PILOT_PAGE_NAME;
+      }
+      const dedupeKey = (acc.platform || 'facebook') + ':' + pid;
+      if (seen.has(dedupeKey)) return;
+      seen.add(dedupeKey);
+      cleaned.push({
+        id: acc.id,
+        workspace_id: acc.workspace_id || workspaceId,
+        platform: acc.platform || 'facebook',
+        page_id: pid || REAL_PILOT_PAGE_ID,
+        page_name: pname,
+        token_hint: acc.token_hint || 'EAA••••',
+        is_simulation: isSimulationAccount(acc),
+        connection_status: acc.connection_status || 'connected',
+        saved_locally_at: acc.saved_locally_at || new Date().toISOString()
+      });
+    });
+    return cleaned;
+  }
+
   function backupKeyForWorkspace(workspaceId) {
     return 'athar_accounts_backup_' + String(workspaceId || 'default');
   }
 
+  function schedulesBackupKeyForWorkspace(workspaceId) {
+    return 'athar_schedules_backup_' + String(workspaceId || 'default');
+  }
+
   function saveAccountsBackup(workspaceId, accounts) {
     if (!Array.isArray(accounts)) return;
-    const sanitized = accounts.map((acc) => ({
-      id: acc.id,
-      workspace_id: acc.workspace_id || workspaceId,
-      platform: acc.platform || 'facebook',
-      page_id: acc.page_id,
-      page_name: acc.page_name || 'أثر طيب - لا ينقطع',
-      token_hint: acc.token_hint || 'EAA••••',
-      is_simulation: isSimulationAccount(acc),
-      connection_status: acc.connection_status || 'connected',
-      saved_locally_at: new Date().toISOString()
-    }));
+    const sanitized = sanitizeAccountRecords(accounts, workspaceId);
     localStorage.setItem(backupKeyForWorkspace(workspaceId), JSON.stringify(sanitized));
   }
 
@@ -254,14 +294,76 @@
       const raw = localStorage.getItem(backupKeyForWorkspace(workspaceId));
       if (!raw) return null;
       const parsed = JSON.parse(raw);
+      return Array.isArray(parsed) ? sanitizeAccountRecords(parsed, workspaceId) : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function saveSchedulesBackup(workspaceId, schedules) {
+    if (!Array.isArray(schedules)) return;
+    const sanitized = schedules.map((s) => ({
+      id: s.id,
+      workspace_id: s.workspace_id || workspaceId,
+      content_id: s.content_id || null,
+      content_title: s.content_title || 'اختيار ذكي تلقائي (من الموثق)',
+      social_account_id: s.social_account_id,
+      page_id: s.page_id === LEGACY_DEMO_PAGE_ID ? REAL_PILOT_PAGE_ID : (s.page_id || REAL_PILOT_PAGE_ID),
+      page_name: !s.page_name || s.page_name.indexOf('وضع المحاكاة') !== -1 ? REAL_PILOT_PAGE_NAME : s.page_name,
+      platform: s.platform || 'facebook',
+      recurrence_rule: s.recurrence_rule || 'once',
+      scheduled_for: s.scheduled_for,
+      status: s.status || 'pending'
+    }));
+    localStorage.setItem(schedulesBackupKeyForWorkspace(workspaceId), JSON.stringify(sanitized));
+  }
+
+  function loadSchedulesBackup(workspaceId) {
+    try {
+      const raw = localStorage.getItem(schedulesBackupKeyForWorkspace(workspaceId));
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
       return Array.isArray(parsed) ? parsed : null;
     } catch {
       return null;
     }
   }
 
+  function formatAdenDateTime(iso, tzName) {
+    if (!iso) return '—';
+    try {
+      return new Intl.DateTimeFormat('ar-EG', {
+        timeZone: tzName || 'Asia/Aden',
+        dateStyle: 'medium',
+        timeStyle: 'short'
+      }).format(new Date(iso));
+    } catch {
+      return String(iso);
+    }
+  }
+
+  function utcIsoToAdenInput(iso) {
+    const d = iso ? new Date(iso) : new Date(Date.now() + 3600000);
+    const valid = Number.isNaN(d.getTime()) ? new Date(Date.now() + 3600000) : d;
+    // Asia/Aden is fixed UTC+03:00 year-round
+    const shifted = new Date(valid.getTime() + 3 * 3600000);
+    return shifted.toISOString().slice(0, 16);
+  }
+
+  function adenInputToUtcIso(localVal) {
+    if (!localVal) return new Date(Date.now() + 3600000).toISOString();
+    const parsed = new Date(localVal + ':00+03:00');
+    if (Number.isNaN(parsed.getTime())) {
+      return new Date(Date.now() + 3600000).toISOString();
+    }
+    return parsed.toISOString();
+  }
+
   global.AtharApi = {
     DEFAULT_API_BASE,
+    REAL_PILOT_PAGE_ID,
+    REAL_PILOT_PAGE_NAME,
+    LEGACY_DEMO_PAGE_ID,
     normalizeApiBase,
     getApiBase,
     setApiBase,
@@ -277,8 +379,14 @@
     maskTokenHint,
     isSimulationToken,
     isSimulationAccount,
+    sanitizeAccountRecords,
     saveAccountsBackup,
     loadAccountsBackup,
+    saveSchedulesBackup,
+    loadSchedulesBackup,
+    formatAdenDateTime,
+    utcIsoToAdenInput,
+    adenInputToUtcIso,
     demoState
   };
 })(window);

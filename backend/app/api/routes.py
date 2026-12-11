@@ -21,7 +21,12 @@ from app.core.security import (
     mask_token_hint,
     verify_password,
 )
-from app.db.database import get_db, seed_pilot_workspace
+from app.db.database import (
+    REAL_PILOT_PAGE_NAME,
+    get_db,
+    migrate_legacy_page_bindings,
+    seed_pilot_workspace,
+)
 from app.db.models import (
     CardDesign,
     ContentItem,
@@ -32,11 +37,25 @@ from app.db.models import (
     VerificationLog,
     Workspace,
 )
-from app.services.publisher import execute_schedule_item, run_due_schedules_tick
+from app.services.publisher import (
+    execute_schedule_item,
+    get_workspace_today_start_utc,
+    run_due_schedules_tick,
+)
 from app.services.verifier import run_athar_verify
 
 router = APIRouter(prefix="/api/v1")
 bearer_scheme = HTTPBearer(auto_error=False)
+
+ALLOWED_RECURRENCE_RULES = {
+    "once",
+    "daily",
+    "weekly",
+    "fajr_adhkar",
+    "morning_adhkar",
+    "evening_adhkar",
+    "friday_special",
+}
 
 
 # --- Pydantic v2 Schemas ---
@@ -56,6 +75,14 @@ class WorkspaceCreateRequest(BaseModel):
     dedication_note: str = ""
     timezone: str = "Asia/Aden"
     daily_post_limit: int = Field(default=6, ge=1, le=50)
+
+
+class WorkspaceUpdateRequest(BaseModel):
+    name: Optional[str] = Field(default=None, min_length=2, max_length=180)
+    dedication_note: Optional[str] = None
+    timezone: Optional[str] = None
+    daily_post_limit: Optional[int] = Field(default=None, ge=1, le=50)
+    engine_status: Optional[str] = None
 
 
 class ContentCreateRequest(BaseModel):
@@ -115,6 +142,15 @@ class ScheduleCreateRequest(BaseModel):
     scheduled_for: Optional[datetime] = None
     recurrence_rule: str = "once"
     publish_now: bool = False
+
+
+class ScheduleUpdateRequest(BaseModel):
+    content_id: Optional[str] = None
+    social_account_id: Optional[str] = None
+    card_design_id: Optional[str] = None
+    scheduled_for: Optional[datetime] = None
+    recurrence_rule: Optional[str] = None
+    status: Optional[str] = None
 
 
 # --- Dependencies ---
@@ -236,10 +272,33 @@ def create_workspace(
         owner_user_id=user.id,
         name=payload.name.strip(),
         dedication_note=payload.dedication_note.strip(),
-        timezone=payload.timezone.strip(),
+        timezone=payload.timezone.strip() or "Asia/Aden",
         daily_post_limit=payload.daily_post_limit,
     )
     db.add(ws)
+    db.commit()
+    db.refresh(ws)
+    return {"workspace": ws}
+
+
+@router.patch("/workspaces/{workspace_id}")
+def update_workspace(
+    payload: WorkspaceUpdateRequest,
+    ws: Workspace = Depends(get_owned_workspace),
+    db: Session = Depends(get_db),
+):
+    if payload.name is not None:
+        ws.name = payload.name.strip()
+    if payload.dedication_note is not None:
+        ws.dedication_note = payload.dedication_note.strip()
+    if payload.timezone is not None and payload.timezone.strip():
+        ws.timezone = payload.timezone.strip()
+    if payload.daily_post_limit is not None:
+        ws.daily_post_limit = payload.daily_post_limit
+    if payload.engine_status is not None:
+        if payload.engine_status not in {"running", "paused", "stopped"}:
+            raise HTTPException(status_code=400, detail="حالة المحرك غير صالحة")
+        ws.engine_status = payload.engine_status
     db.commit()
     db.refresh(ws)
     return {"workspace": ws}
@@ -292,7 +351,8 @@ def get_dashboard(ws: Workspace = Depends(get_owned_workspace), db: Session = De
         or 0
     )
 
-    today_start = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
+    migrate_legacy_page_bindings(db, ws.id)
+    today_start = get_workspace_today_start_utc(ws.timezone)
     pub_today = (
         db.query(func.count(PublishLog.id))
         .filter(PublishLog.workspace_id == ws.id, PublishLog.status == "success", PublishLog.published_at >= today_start)
@@ -311,13 +371,34 @@ def get_dashboard(ws: Workspace = Depends(get_owned_workspace), db: Session = De
         .group_by(ContentItem.category)
         .all()
     )
-    recent_logs = (
-        db.query(PublishLog)
+    recent_log_rows = (
+        db.query(PublishLog, SocialAccount, PublishSchedule, ContentItem)
+        .outerjoin(SocialAccount, SocialAccount.id == PublishLog.social_account_id)
+        .outerjoin(PublishSchedule, PublishSchedule.id == PublishLog.schedule_id)
+        .outerjoin(ContentItem, ContentItem.id == PublishSchedule.content_id)
         .filter(PublishLog.workspace_id == ws.id)
         .order_by(desc(PublishLog.published_at))
         .limit(8)
         .all()
     )
+    recent_logs = [
+        {
+            "id": log.id,
+            "workspace_id": log.workspace_id,
+            "schedule_id": log.schedule_id,
+            "social_account_id": log.social_account_id,
+            "page_id": social.page_id if social else "",
+            "page_name": (social.page_name if social and social.page_name else REAL_PILOT_PAGE_NAME),
+            "platform": social.platform if social else "facebook",
+            "content_title": content.title if content else None,
+            "recurrence_rule": sched.recurrence_rule if sched else None,
+            "platform_post_id": log.platform_post_id,
+            "status": log.status,
+            "error_message": log.error_message,
+            "published_at": log.published_at,
+        }
+        for log, social, sched, content in recent_log_rows
+    ]
 
     settings = get_settings()
     return {
@@ -625,14 +706,18 @@ def create_card(
 # --- 5. Social Accounts ---
 @router.get("/workspaces/{workspace_id}/social-accounts")
 def list_social_accounts(ws: Workspace = Depends(get_owned_workspace), db: Session = Depends(get_db)):
+    migrate_legacy_page_bindings(db, ws.id)
     rows = db.query(SocialAccount).filter(SocialAccount.workspace_id == ws.id).all()
     result = []
     for row in rows:
         is_sim = False
         try:
             plain = decrypt_social_token(row.encrypted_access_token)
-            hint = mask_token_hint(plain)
-            is_sim = plain.startswith(("MOCK_", "TEST_", "DEMO_"))
+            if plain == "PENDING_REAL_PAGE_TOKEN":
+                hint = "بانتظار إدخال الرمز الممدد"
+            else:
+                hint = mask_token_hint(plain)
+                is_sim = plain.startswith(("MOCK_", "TEST_", "DEMO_"))
         except Exception:
             hint = "••••••••"
         result.append(
@@ -641,7 +726,7 @@ def list_social_accounts(ws: Workspace = Depends(get_owned_workspace), db: Sessi
                 "workspace_id": row.workspace_id,
                 "platform": row.platform,
                 "page_id": row.page_id,
-                "page_name": row.page_name,
+                "page_name": row.page_name or REAL_PILOT_PAGE_NAME,
                 "token_hint": hint,
                 "is_simulation": is_sim,
                 "token_expires_at": row.token_expires_at,
@@ -658,9 +743,10 @@ def connect_social_account(
     ws: Workspace = Depends(get_owned_workspace),
     db: Session = Depends(get_db),
 ):
+    migrate_legacy_page_bindings(db, ws.id)
     clean_token = payload.access_token.strip()
     clean_page_id = payload.page_id.strip()
-    clean_page_name = payload.page_name.strip() or "أثر طيب - لا ينقطع"
+    clean_page_name = payload.page_name.strip() or REAL_PILOT_PAGE_NAME
     is_sim = clean_token.startswith(("MOCK_", "TEST_", "DEMO_"))
     hint = mask_token_hint(clean_token)
     encrypted = encrypt_social_token(clean_token)
@@ -705,6 +791,7 @@ def connect_social_account(
     db.add(acc)
     db.commit()
     db.refresh(acc)
+    migrate_legacy_page_bindings(db, ws.id)
     return {
         "account": {
             "id": acc.id,
@@ -850,16 +937,62 @@ def delete_social_account(
 
 
 # --- 6. Schedules ---
+def serialize_schedule(
+    sched: PublishSchedule,
+    content: Optional[ContentItem],
+    social: Optional[SocialAccount],
+    card: Optional[CardDesign],
+) -> dict:
+    return {
+        "id": sched.id,
+        "workspace_id": sched.workspace_id,
+        "content_id": sched.content_id,
+        "content_title": content.title if content else "اختيار ذكي تلقائي (من الموثق)",
+        "content_category": content.category if content else None,
+        "content_verification_status": content.verification_status if content else None,
+        "social_account_id": sched.social_account_id,
+        "page_id": social.page_id if social else "",
+        "page_name": (social.page_name if social and social.page_name else REAL_PILOT_PAGE_NAME),
+        "platform": social.platform if social else "facebook",
+        "card_design_id": sched.card_design_id,
+        "card_template": card.template_name if card else None,
+        "scheduled_for": sched.scheduled_for,
+        "recurrence_rule": sched.recurrence_rule,
+        "status": sched.status,
+        "retry_count": sched.retry_count,
+        "created_at": sched.created_at,
+    }
+
+
+def load_serialized_schedule(db: Session, schedule_id: str) -> Optional[dict]:
+    row = (
+        db.query(PublishSchedule, ContentItem, SocialAccount, CardDesign)
+        .outerjoin(ContentItem, ContentItem.id == PublishSchedule.content_id)
+        .outerjoin(SocialAccount, SocialAccount.id == PublishSchedule.social_account_id)
+        .outerjoin(CardDesign, CardDesign.id == PublishSchedule.card_design_id)
+        .filter(PublishSchedule.id == schedule_id)
+        .first()
+    )
+    if not row:
+        return None
+    sched, content, social, card = row
+    return serialize_schedule(sched, content, social, card)
+
+
 @router.get("/workspaces/{workspace_id}/schedules")
 def list_schedules(ws: Workspace = Depends(get_owned_workspace), db: Session = Depends(get_db)):
+    migrate_legacy_page_bindings(db, ws.id)
     rows = (
-        db.query(PublishSchedule)
+        db.query(PublishSchedule, ContentItem, SocialAccount, CardDesign)
+        .outerjoin(ContentItem, ContentItem.id == PublishSchedule.content_id)
+        .outerjoin(SocialAccount, SocialAccount.id == PublishSchedule.social_account_id)
+        .outerjoin(CardDesign, CardDesign.id == PublishSchedule.card_design_id)
         .filter(PublishSchedule.workspace_id == ws.id)
         .order_by(desc(PublishSchedule.scheduled_for))
         .limit(100)
         .all()
     )
-    return {"schedules": rows}
+    return {"schedules": [serialize_schedule(s, c, sa, cd) for s, c, sa, cd in rows]}
 
 
 @router.post("/workspaces/{workspace_id}/schedules", status_code=201)
@@ -868,6 +1001,18 @@ async def create_schedule(
     ws: Workspace = Depends(get_owned_workspace),
     db: Session = Depends(get_db),
 ):
+    migrate_legacy_page_bindings(db, ws.id)
+    social = (
+        db.query(SocialAccount)
+        .filter(SocialAccount.id == payload.social_account_id, SocialAccount.workspace_id == ws.id)
+        .first()
+    )
+    if not social:
+        raise HTTPException(status_code=404, detail="الصفحة المستهدفة غير موجودة في هذه المساحة")
+
+    if payload.recurrence_rule not in ALLOWED_RECURRENCE_RULES:
+        raise HTTPException(status_code=400, detail="نمط التكرار غير صالح")
+
     if payload.content_id:
         item = (
             db.query(ContentItem)
@@ -878,8 +1023,23 @@ async def create_schedule(
             raise HTTPException(status_code=404, detail="المحتوى غير موجود")
         if item.verification_status != "verified":
             raise HTTPException(status_code=422, detail="لا يمكن جدولة محتوى غير موثق شرعياً")
+    else:
+        verified_exists = (
+            db.query(ContentItem.id)
+            .filter(ContentItem.workspace_id == ws.id, ContentItem.verification_status == "verified")
+            .first()
+        )
+        if not verified_exists:
+            raise HTTPException(
+                status_code=422,
+                detail="لا يوجد محتوى معتمد (موثق) في المكتبة حالياً. يرجى اعتماد نص واحد على الأقل أولاً.",
+            )
 
-    sched_time = datetime.now(timezone.utc) if payload.publish_now else (payload.scheduled_for or datetime.now(timezone.utc) + timedelta(hours=1))
+    sched_time = (
+        datetime.now(timezone.utc)
+        if payload.publish_now
+        else (payload.scheduled_for or datetime.now(timezone.utc) + timedelta(hours=1))
+    )
     sched = PublishSchedule(
         workspace_id=ws.id,
         content_id=payload.content_id,
@@ -895,9 +1055,94 @@ async def create_schedule(
 
     if payload.publish_now:
         ok, msg, post_id = await execute_schedule_item(db, sched.id, bypass_engine_check=True)
-        return {"schedule": sched, "execution": {"success": ok, "message": msg, "post_id": post_id}}
+        return {
+            "schedule": load_serialized_schedule(db, sched.id) or sched,
+            "execution": {"success": ok, "message": msg, "post_id": post_id},
+        }
 
-    return {"schedule": sched}
+    return {"schedule": load_serialized_schedule(db, sched.id) or sched}
+
+
+@router.patch("/workspaces/{workspace_id}/schedules/{schedule_id}")
+def update_schedule(
+    schedule_id: str,
+    payload: ScheduleUpdateRequest,
+    ws: Workspace = Depends(get_owned_workspace),
+    db: Session = Depends(get_db),
+):
+    sched = (
+        db.query(PublishSchedule)
+        .filter(PublishSchedule.id == schedule_id, PublishSchedule.workspace_id == ws.id)
+        .first()
+    )
+    if not sched:
+        raise HTTPException(status_code=404, detail="مهمة الجدولة غير موجودة")
+
+    if payload.social_account_id is not None:
+        social = (
+            db.query(SocialAccount)
+            .filter(SocialAccount.id == payload.social_account_id, SocialAccount.workspace_id == ws.id)
+            .first()
+        )
+        if not social:
+            raise HTTPException(status_code=404, detail="الصفحة المستهدفة غير موجودة")
+        sched.social_account_id = social.id
+
+    if "content_id" in payload.model_fields_set:
+        if payload.content_id:
+            item = (
+                db.query(ContentItem)
+                .filter(ContentItem.id == payload.content_id, ContentItem.workspace_id == ws.id)
+                .first()
+            )
+            if not item:
+                raise HTTPException(status_code=404, detail="المحتوى غير موجود")
+            if item.verification_status != "verified":
+                raise HTTPException(status_code=422, detail="لا يمكن جدولة محتوى غير موثق شرعياً")
+            sched.content_id = item.id
+        else:
+            sched.content_id = None
+
+    if payload.card_design_id is not None:
+        sched.card_design_id = payload.card_design_id or None
+
+    if payload.recurrence_rule is not None:
+        if payload.recurrence_rule not in ALLOWED_RECURRENCE_RULES:
+            raise HTTPException(status_code=400, detail="نمط التكرار غير صالح")
+        sched.recurrence_rule = payload.recurrence_rule
+
+    if payload.scheduled_for is not None:
+        sched.scheduled_for = payload.scheduled_for
+
+    if payload.status is not None:
+        if payload.status not in {"pending", "cancelled"}:
+            raise HTTPException(status_code=400, detail="لا يمكن تعديل الحالة إلا إلى pending أو cancelled")
+        sched.status = payload.status
+
+    db.commit()
+    return {"schedule": load_serialized_schedule(db, sched.id) or sched}
+
+
+@router.post("/workspaces/{workspace_id}/schedules/process-due")
+async def process_due_schedules(
+    ws: Workspace = Depends(get_owned_workspace),
+    db: Session = Depends(get_db),
+):
+    migrate_legacy_page_bindings(db, ws.id)
+    if ws.engine_status != "running":
+        ws.engine_status = "running"
+        db.commit()
+    summary = await run_due_schedules_tick(db, workspace_id=ws.id)
+    return {
+        "processed": summary["processed"],
+        "published": summary["published"],
+        "failed": summary["failed"],
+        "message": (
+            f"تم فحص المستحقات: معالجة {summary['processed']} مهمة (نُشرت: {summary['published']}، فشلت: {summary['failed']})"
+            if summary["processed"] > 0
+            else "لا توجد مهام مستحقة للتنفيذ في الوقت الحالي"
+        ),
+    }
 
 
 @router.post("/workspaces/{workspace_id}/schedules/{schedule_id}/publish-now")
@@ -938,13 +1183,36 @@ def delete_schedule(
 # --- 7. Analytics & CSV Export ---
 @router.get("/workspaces/{workspace_id}/analytics")
 def get_analytics(ws: Workspace = Depends(get_owned_workspace), db: Session = Depends(get_db)):
-    logs = (
-        db.query(PublishLog)
+    migrate_legacy_page_bindings(db, ws.id)
+    log_rows = (
+        db.query(PublishLog, SocialAccount, PublishSchedule, ContentItem)
+        .outerjoin(SocialAccount, SocialAccount.id == PublishLog.social_account_id)
+        .outerjoin(PublishSchedule, PublishSchedule.id == PublishLog.schedule_id)
+        .outerjoin(ContentItem, ContentItem.id == PublishSchedule.content_id)
         .filter(PublishLog.workspace_id == ws.id)
         .order_by(desc(PublishLog.published_at))
         .limit(100)
         .all()
     )
+    logs = [
+        {
+            "id": log.id,
+            "workspace_id": log.workspace_id,
+            "schedule_id": log.schedule_id,
+            "social_account_id": log.social_account_id,
+            "page_id": social.page_id if social else "",
+            "page_name": (social.page_name if social and social.page_name else REAL_PILOT_PAGE_NAME),
+            "platform": social.platform if social else "facebook",
+            "content_title": content.title if content else None,
+            "content_category": content.category if content else None,
+            "recurrence_rule": sched.recurrence_rule if sched else None,
+            "platform_post_id": log.platform_post_id,
+            "status": log.status,
+            "error_message": log.error_message,
+            "published_at": log.published_at,
+        }
+        for log, social, sched, content in log_rows
+    ]
     by_cat = (
         db.query(ContentItem.category, func.count(ContentItem.id), func.sum(ContentItem.publish_count))
         .filter(ContentItem.workspace_id == ws.id)

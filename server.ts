@@ -4,7 +4,7 @@ import path from 'node:path';
 import fs from 'node:fs';
 import express, { Request, Response, NextFunction } from 'express';
 import { createServer as createViteServer } from 'vite';
-import { db, initDatabase, seedPilotWorkspaceForUser } from './server/db.ts';
+import { db, initDatabase, migrateLegacyPageBindings, REAL_PILOT_PAGE_NAME, seedPilotWorkspaceForUser } from './server/db.ts';
 import {
   hashPassword,
   verifyPassword,
@@ -16,7 +16,7 @@ import {
   JwtPayload
 } from './server/security.ts';
 import { runAtharVerify } from './server/verifier.ts';
-import { executeScheduleItem, runDueSchedulesTick } from './server/publisher.ts';
+import { executeScheduleItem, getWorkspaceTodayStartIso, runDueSchedulesTick } from './server/publisher.ts';
 import { AUTHENTIC_SEED_CONTENT } from './server/seedData.ts';
 
 initDatabase();
@@ -284,21 +284,24 @@ async function startServer() {
   });
 
   app.patch('/api/v1/workspaces/:workspaceId', requireAuth, requireWorkspaceOwner, (req: AuthenticatedRequest, res) => {
-    const { name, dedication_note, timezone, daily_post_limit } = req.body as {
+    const { name, dedication_note, timezone, daily_post_limit, engine_status } = req.body as {
       name?: string;
       dedication_note?: string;
       timezone?: string;
       daily_post_limit?: number;
+      engine_status?: 'running' | 'paused' | 'stopped';
     };
     const ws = req.workspace!;
     const updatedName = (name ?? ws.name).trim();
     const updatedNote = (dedication_note ?? ws.dedication_note).trim();
-    const updatedTz = (timezone ?? ws.timezone).trim();
+    const updatedTz = (timezone ?? ws.timezone).trim() || 'Asia/Aden';
     const updatedLimit = Math.min(50, Math.max(1, Number(daily_post_limit ?? ws.daily_post_limit) || 6));
+    const allowedEngine = new Set(['running', 'paused', 'stopped']);
+    const updatedEngine = engine_status && allowedEngine.has(engine_status) ? engine_status : ws.engine_status;
 
     db.prepare(`
-      UPDATE workspaces SET name = ?, dedication_note = ?, timezone = ?, daily_post_limit = ? WHERE id = ?
-    `).run(updatedName, updatedNote, updatedTz, updatedLimit, ws.id);
+      UPDATE workspaces SET name = ?, dedication_note = ?, timezone = ?, daily_post_limit = ?, engine_status = ? WHERE id = ?
+    `).run(updatedName, updatedNote, updatedTz, updatedLimit, updatedEngine, ws.id);
 
     const refreshed = db.prepare('SELECT * FROM workspaces WHERE id = ?').get(ws.id);
     res.json({ workspace: refreshed });
@@ -307,6 +310,7 @@ async function startServer() {
   // 1. Dashboard & Engine Control
   app.get('/api/v1/workspaces/:workspaceId/dashboard', requireAuth, requireWorkspaceOwner, (req: AuthenticatedRequest, res) => {
     const wsId = req.workspace!.id;
+    migrateLegacyPageBindings(wsId);
 
     const totalLibrary = (db.prepare('SELECT COUNT(*) AS cnt FROM content_library WHERE workspace_id = ?').get(wsId) as { cnt: number }).cnt;
     const verifiedCount = (db.prepare(`SELECT COUNT(*) AS cnt FROM content_library WHERE workspace_id = ? AND verification_status = 'verified'`).get(wsId) as { cnt: number }).cnt;
@@ -318,11 +322,10 @@ async function startServer() {
     const failedCount = (db.prepare(`SELECT COUNT(*) AS cnt FROM publish_logs WHERE workspace_id = ? AND status = 'failed'`).get(wsId) as { cnt: number }).cnt;
     const connectedPages = (db.prepare(`SELECT COUNT(*) AS cnt FROM social_accounts WHERE workspace_id = ? AND connection_status = 'connected'`).get(wsId) as { cnt: number }).cnt;
 
-    const todayStart = new Date();
-    todayStart.setUTCHours(0, 0, 0, 0);
+    const todayStartIso = getWorkspaceTodayStartIso(req.workspace!.timezone);
     const publishedToday = (
       db.prepare(`SELECT COUNT(*) AS cnt FROM publish_logs WHERE workspace_id = ? AND status = 'success' AND published_at >= ?`)
-        .get(wsId, todayStart.toISOString()) as { cnt: number }
+        .get(wsId, todayStartIso) as { cnt: number }
     ).cnt;
 
     const lastPublishRow = db
@@ -767,6 +770,7 @@ async function startServer() {
   // 5. Social Accounts (Encrypted Server-Side Tokens)
   app.get('/api/v1/workspaces/:workspaceId/social-accounts', requireAuth, requireWorkspaceOwner, (req: AuthenticatedRequest, res) => {
     const wsId = req.workspace!.id;
+    migrateLegacyPageBindings(wsId);
     const rows = db
       .prepare('SELECT id, workspace_id, platform, page_id, page_name, encrypted_access_token, token_expires_at, connection_status, created_at FROM social_accounts WHERE workspace_id = ? ORDER BY created_at DESC')
       .all(wsId) as Array<{
@@ -786,8 +790,12 @@ async function startServer() {
       let isSimulation = false;
       try {
         const plain = decryptToken(row.encrypted_access_token);
-        hint = maskTokenHint(plain);
-        isSimulation = plain.startsWith('MOCK_') || plain.startsWith('TEST_') || plain.startsWith('DEMO_');
+        if (plain === 'PENDING_REAL_PAGE_TOKEN') {
+          hint = 'بانتظار إدخال الرمز الممدد';
+        } else {
+          hint = maskTokenHint(plain);
+          isSimulation = plain.startsWith('MOCK_') || plain.startsWith('TEST_') || plain.startsWith('DEMO_');
+        }
       } catch {
         hint = '••••••••';
       }
@@ -796,7 +804,7 @@ async function startServer() {
         workspace_id: row.workspace_id,
         platform: row.platform,
         page_id: row.page_id,
-        page_name: row.page_name,
+        page_name: row.page_name || REAL_PILOT_PAGE_NAME,
         token_hint: hint,
         is_simulation: isSimulation,
         token_expires_at: row.token_expires_at,
@@ -1040,13 +1048,16 @@ async function startServer() {
   // 6. Publish Schedule & Immediate Execution
   app.get('/api/v1/workspaces/:workspaceId/schedules', requireAuth, requireWorkspaceOwner, (req: AuthenticatedRequest, res) => {
     const wsId = req.workspace!.id;
+    migrateLegacyPageBindings(wsId);
     const schedules = db
       .prepare(`
         SELECT ps.*,
-               cl.title AS content_title,
+               COALESCE(cl.title, 'اختيار ذكي تلقائي (من الموثق)') AS content_title,
+               cl.category AS content_category,
                cl.verification_status AS content_verification_status,
-               sa.page_name,
-               sa.platform,
+               COALESCE(sa.page_name, ?) AS page_name,
+               COALESCE(sa.page_id, '') AS page_id,
+               COALESCE(sa.platform, 'facebook') AS platform,
                cd.template_name AS card_template
         FROM publish_schedule ps
         LEFT JOIN content_library cl ON cl.id = ps.content_id
@@ -1056,18 +1067,19 @@ async function startServer() {
         ORDER BY ps.scheduled_for DESC
         LIMIT 100
       `)
-      .all(wsId);
+      .all(REAL_PILOT_PAGE_NAME, wsId);
     res.json({ schedules });
   });
 
   app.post('/api/v1/workspaces/:workspaceId/schedules', requireAuth, requireWorkspaceOwner, async (req: AuthenticatedRequest, res) => {
     const wsId = req.workspace!.id;
+    migrateLegacyPageBindings(wsId);
     const { content_id, social_account_id, card_design_id, scheduled_for, recurrence_rule, publish_now } = req.body as {
       content_id?: string | null;
       social_account_id?: string;
       card_design_id?: string | null;
       scheduled_for?: string;
-      recurrence_rule?: 'once' | 'daily' | 'weekly' | 'fajr_adhkar' | 'evening_adhkar' | 'friday_special';
+      recurrence_rule?: 'once' | 'daily' | 'weekly' | 'fajr_adhkar' | 'morning_adhkar' | 'evening_adhkar' | 'friday_special';
       publish_now?: boolean;
     };
 
@@ -1096,9 +1108,21 @@ async function startServer() {
         });
         return;
       }
+    } else {
+      const verifiedCount = (
+        db.prepare(`SELECT COUNT(*) AS cnt FROM content_library WHERE workspace_id = ? AND verification_status = 'verified'`).get(wsId) as {
+          cnt: number;
+        }
+      ).cnt;
+      if (verifiedCount === 0) {
+        res.status(422).json({
+          error: 'لا يوجد محتوى معتمد (موثق) في المكتبة حالياً. يرجى اعتماد نص واحد على الأقل أولاً.'
+        });
+        return;
+      }
     }
 
-    const allowedRules = new Set(['once', 'daily', 'weekly', 'fajr_adhkar', 'evening_adhkar', 'friday_special']);
+    const allowedRules = new Set(['once', 'daily', 'weekly', 'fajr_adhkar', 'morning_adhkar', 'evening_adhkar', 'friday_special']);
     const rule = recurrence_rule && allowedRules.has(recurrence_rule) ? recurrence_rule : 'once';
     const schedIso = publish_now
       ? new Date().toISOString()
@@ -1114,15 +1138,120 @@ async function startServer() {
       VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', 0, ?)
     `).run(id, wsId, content_id || null, social_account_id, card_design_id || null, schedIso, rule, now);
 
+    const fetchSerialized = (schedId: string) =>
+      db
+        .prepare(`
+          SELECT ps.*,
+                 COALESCE(cl.title, 'اختيار ذكي تلقائي (من الموثق)') AS content_title,
+                 cl.category AS content_category,
+                 cl.verification_status AS content_verification_status,
+                 COALESCE(sa.page_name, ?) AS page_name,
+                 COALESCE(sa.page_id, '') AS page_id,
+                 COALESCE(sa.platform, 'facebook') AS platform
+          FROM publish_schedule ps
+          LEFT JOIN content_library cl ON cl.id = ps.content_id
+          LEFT JOIN social_accounts sa ON sa.id = ps.social_account_id
+          WHERE ps.id = ?
+        `)
+        .get(REAL_PILOT_PAGE_NAME, schedId);
+
     if (publish_now) {
       const execResult = await executeScheduleItem(id, true);
-      const updated = db.prepare('SELECT * FROM publish_schedule WHERE id = ?').get(id);
-      res.status(201).json({ schedule: updated, execution: execResult });
+      res.status(201).json({ schedule: fetchSerialized(id), execution: execResult });
       return;
     }
 
-    const created = db.prepare('SELECT * FROM publish_schedule WHERE id = ?').get(id);
-    res.status(201).json({ schedule: created });
+    res.status(201).json({ schedule: fetchSerialized(id) });
+  });
+
+  app.patch('/api/v1/workspaces/:workspaceId/schedules/:scheduleId', requireAuth, requireWorkspaceOwner, (req: AuthenticatedRequest, res) => {
+    const wsId = req.workspace!.id;
+    const { scheduleId } = req.params;
+    const existing = db.prepare('SELECT * FROM publish_schedule WHERE id = ? AND workspace_id = ?').get(scheduleId, wsId) as
+      | { id: string; content_id: string | null; social_account_id: string; scheduled_for: string; recurrence_rule: string; status: string }
+      | undefined;
+    if (!existing) {
+      res.status(404).json({ error: 'مهمة الجدولة غير موجودة' });
+      return;
+    }
+
+    const { content_id, social_account_id, scheduled_for, recurrence_rule, status } = req.body as {
+      content_id?: string | null;
+      social_account_id?: string;
+      scheduled_for?: string;
+      recurrence_rule?: string;
+      status?: string;
+    };
+
+    let nextSocialId = existing.social_account_id;
+    if (social_account_id) {
+      const social = db.prepare('SELECT id FROM social_accounts WHERE id = ? AND workspace_id = ?').get(social_account_id, wsId);
+      if (!social) {
+        res.status(404).json({ error: 'الصفحة المستهدفة غير موجودة' });
+        return;
+      }
+      nextSocialId = social_account_id;
+    }
+
+    let nextContentId = existing.content_id;
+    if (content_id !== undefined) {
+      if (content_id) {
+        const content = db.prepare('SELECT id, verification_status FROM content_library WHERE id = ? AND workspace_id = ?').get(content_id, wsId) as
+          | { id: string; verification_status: string }
+          | undefined;
+        if (!content || content.verification_status !== 'verified') {
+          res.status(422).json({ error: 'لا يمكن جدولة محتوى غير موثق شرعياً' });
+          return;
+        }
+        nextContentId = content.id;
+      } else {
+        nextContentId = null;
+      }
+    }
+
+    const allowedRules = new Set(['once', 'daily', 'weekly', 'fajr_adhkar', 'morning_adhkar', 'evening_adhkar', 'friday_special']);
+    const nextRule = recurrence_rule && allowedRules.has(recurrence_rule) ? recurrence_rule : existing.recurrence_rule;
+    const nextSched =
+      scheduled_for && !Number.isNaN(new Date(scheduled_for).getTime())
+        ? new Date(scheduled_for).toISOString()
+        : existing.scheduled_for;
+    const nextStatus = status === 'pending' || status === 'cancelled' ? status : existing.status;
+
+    db.prepare(`
+      UPDATE publish_schedule
+      SET content_id = ?, social_account_id = ?, scheduled_for = ?, recurrence_rule = ?, status = ?
+      WHERE id = ? AND workspace_id = ?
+    `).run(nextContentId, nextSocialId, nextSched, nextRule, nextStatus, scheduleId, wsId);
+
+    const updated = db
+      .prepare(`
+        SELECT ps.*,
+               COALESCE(cl.title, 'اختيار ذكي تلقائي (من الموثق)') AS content_title,
+               COALESCE(sa.page_name, ?) AS page_name,
+               COALESCE(sa.page_id, '') AS page_id
+        FROM publish_schedule ps
+        LEFT JOIN content_library cl ON cl.id = ps.content_id
+        LEFT JOIN social_accounts sa ON sa.id = ps.social_account_id
+        WHERE ps.id = ?
+      `)
+      .get(REAL_PILOT_PAGE_NAME, scheduleId);
+    res.json({ schedule: updated });
+  });
+
+  app.post('/api/v1/workspaces/:workspaceId/schedules/process-due', requireAuth, requireWorkspaceOwner, async (req: AuthenticatedRequest, res) => {
+    const wsId = req.workspace!.id;
+    migrateLegacyPageBindings(wsId);
+    if (req.workspace!.engine_status !== 'running') {
+      db.prepare(`UPDATE workspaces SET engine_status = 'running' WHERE id = ?`).run(wsId);
+    }
+    const summary = await runDueSchedulesTick(wsId);
+    res.json({
+      ...summary,
+      message:
+        summary.processed > 0
+          ? `تم فحص المستحقات: معالجة ${summary.processed} مهمة (نُشرت: ${summary.published}، فشلت: ${summary.failed})`
+          : 'لا توجد مهام مستحقة للتنفيذ في الوقت الحالي'
+    });
   });
 
   app.post('/api/v1/workspaces/:workspaceId/schedules/:scheduleId/publish-now', requireAuth, requireWorkspaceOwner, async (req: AuthenticatedRequest, res) => {

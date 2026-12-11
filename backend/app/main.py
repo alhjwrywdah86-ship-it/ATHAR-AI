@@ -1,4 +1,5 @@
 import asyncio
+import logging
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
@@ -9,14 +10,24 @@ from app.core.config import get_settings
 from app.db.database import SessionLocal, init_db
 from app.services.publisher import run_due_schedules_tick
 
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+)
+logger = logging.getLogger("athar.main")
+
 
 async def scheduler_worker() -> None:
+    logger.info("ATHAR ENGINE scheduler worker started (interval=30s)")
     while True:
         try:
             with SessionLocal() as db:
                 await run_due_schedules_tick(db)
-        except Exception:
-            pass
+        except asyncio.CancelledError:
+            logger.info("ATHAR ENGINE scheduler worker stopped")
+            raise
+        except Exception as exc:
+            logger.exception("ATHAR ENGINE scheduler worker error: %s", exc)
         await asyncio.sleep(30)
 
 
@@ -28,6 +39,10 @@ async def lifespan(_app: FastAPI):
         yield
     finally:
         task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
 
 
 settings = get_settings()

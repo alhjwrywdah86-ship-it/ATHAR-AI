@@ -1,7 +1,8 @@
 import React, { useState } from 'react';
-import { Link2, PlugZap, Trash2, CalendarClock, Send, Eye, EyeOff, Pencil, RefreshCw } from 'lucide-react';
+import { Link2, PlugZap, Trash2, CalendarClock, Send, Eye, EyeOff, Pencil, Play } from 'lucide-react';
 import { apiRequest } from '../api';
 import {
+  CATEGORY_LABELS,
   CardDesign,
   ContentItem,
   RECURRENCE_LABELS,
@@ -31,9 +32,13 @@ interface TestPostResponse {
   message: string;
 }
 
-function formatDateTimeAr(iso: string): string {
+const REAL_PILOT_PAGE_ID = '1451526404715614';
+const REAL_PILOT_PAGE_NAME = 'أثر طيب - لا ينقطع';
+
+function formatAdenDateTime(iso: string): string {
   try {
     return new Intl.DateTimeFormat('ar-EG', {
+      timeZone: 'Asia/Aden',
       dateStyle: 'medium',
       timeStyle: 'short'
     }).format(new Date(iso));
@@ -42,10 +47,24 @@ function formatDateTimeAr(iso: string): string {
   }
 }
 
-function isAccountSimulation(acc: SocialAccount): boolean {
-  if (typeof acc.is_simulation === 'boolean') return acc.is_simulation;
-  const hint = String(acc.token_hint || '').trim().toUpperCase();
-  return hint.startsWith('MOCK') || hint.startsWith('TEST') || hint.startsWith('DEMO');
+function utcIsoToAdenInput(iso?: string): string {
+  const base = iso ? new Date(iso) : new Date(Date.now() + 3600 * 1000);
+  const valid = Number.isNaN(base.getTime()) ? new Date(Date.now() + 3600 * 1000) : base;
+  const shifted = new Date(valid.getTime() + 3 * 3600 * 1000);
+  return shifted.toISOString().slice(0, 16);
+}
+
+function adenInputToUtcIso(localVal: string): string {
+  if (!localVal) return new Date(Date.now() + 3600 * 1000).toISOString();
+  const parsed = new Date(`${localVal}:00+03:00`);
+  if (Number.isNaN(parsed.getTime())) {
+    return new Date(Date.now() + 3600 * 1000).toISOString();
+  }
+  return parsed.toISOString();
+}
+
+function isAccountPendingToken(acc: SocialAccount): boolean {
+  return acc.connection_status === 'disconnected' || String(acc.token_hint || '').includes('بانتظار');
 }
 
 export const SchedulerView: React.FC<SchedulerViewProps> = ({
@@ -62,8 +81,8 @@ export const SchedulerView: React.FC<SchedulerViewProps> = ({
 }) => {
   // Social connection / edit form
   const [platform, setPlatform] = useState<'facebook' | 'instagram'>('facebook');
-  const [pageId, setPageId] = useState('');
-  const [pageName, setPageName] = useState('');
+  const [pageId, setPageId] = useState(REAL_PILOT_PAGE_ID);
+  const [pageName, setPageName] = useState(REAL_PILOT_PAGE_NAME);
   const [accessToken, setAccessToken] = useState('');
   const [showToken, setShowToken] = useState(false);
   const [editingAccountId, setEditingAccountId] = useState<string | null>(null);
@@ -72,30 +91,29 @@ export const SchedulerView: React.FC<SchedulerViewProps> = ({
   // Direct live test post panel
   const [testAccountId, setTestAccountId] = useState<string>(accounts[0]?.id || '__draft__');
   const [testMessage, setTestMessage] = useState<string>(
-    'أثر طيب - لا ينقطع: رسالة اختبار النشر الآلي عبر منصة أثر'
+    'أثر طيب - لا ينقطع: منشور تجريبي مباشر عبر منصة أثر للتحقق من الربط مع فيسبوك.'
   );
   const [testingPost, setTestingPost] = useState(false);
   const [testResult, setTestResult] = useState<TestPostResponse | null>(null);
 
-  // Schedule creation form
+  // Schedule creation / edit form (strictly verified content only)
   const verifiedItems = items.filter((i) => i.verification_status === 'verified');
+  const [editingScheduleId, setEditingScheduleId] = useState<string | null>(null);
   const [selectedContentId, setSelectedContentId] = useState<string>('');
   const [selectedAccountId, setSelectedAccountId] = useState<string>(accounts[0]?.id || '');
   const [selectedCardId, setSelectedCardId] = useState<string>(attachedCardId || '');
   const [recurrence, setRecurrence] = useState<RecurrenceRule>('daily');
-  const [scheduledFor, setScheduledFor] = useState<string>(() => {
-    const d = new Date(Date.now() + 3600 * 1000);
-    return new Date(d.getTime() - d.getTimezoneOffset() * 60000).toISOString().slice(0, 16);
-  });
+  const [scheduledFor, setScheduledFor] = useState<string>(() => utcIsoToAdenInput());
   const [scheduling, setScheduling] = useState(false);
+  const [processingDue, setProcessingDue] = useState(false);
 
   async function handleConnectPage(e: React.FormEvent) {
     e.preventDefault();
-    const cleanPageId = pageId.trim();
-    const cleanPageName = pageName.trim() || 'أثر طيب - لا ينقطع';
+    const cleanPageId = pageId.trim() || REAL_PILOT_PAGE_ID;
+    const cleanPageName = pageName.trim() || REAL_PILOT_PAGE_NAME;
     const cleanToken = accessToken.trim();
     if (!cleanPageId || cleanToken.length < 8) {
-      onNotify('يرجى إدخال معرّف الصفحة الرقمي ورمز الوصول الممدد', true);
+      onNotify('يرجى إدخال معرّف الصفحة الرقمي ورمز الوصول الممدد الحقيقي (EAA...)', true);
       return;
     }
 
@@ -114,15 +132,15 @@ export const SchedulerView: React.FC<SchedulerViewProps> = ({
           })
         }
       );
-      setPageId('');
-      setPageName('');
+      setPageId(REAL_PILOT_PAGE_ID);
+      setPageName(REAL_PILOT_PAGE_NAME);
       setAccessToken('');
       setEditingAccountId(null);
       if (res.account?.id) {
         setTestAccountId(res.account.id);
         setSelectedAccountId(res.account.id);
       }
-      onNotify(`تم حفظ الرمز بنجاح (${res.account?.token_hint || 'EAA••••'}) وربط الصفحة`);
+      onNotify(`تم حفظ الرمز وتشفيره (${res.account?.token_hint || 'EAA••••'}) وربط الصفحة`);
       await onRefresh();
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'فشل ربط الصفحة', true);
@@ -131,44 +149,21 @@ export const SchedulerView: React.FC<SchedulerViewProps> = ({
     }
   }
 
-  function handleStartEdit(acc: SocialAccount) {
+  function handleStartEditAccount(acc: SocialAccount) {
     setEditingAccountId(acc.id);
     setPlatform(acc.platform);
-    setPageId(acc.page_id);
-    setPageName(acc.page_name || 'أثر طيب - لا ينقطع');
+    setPageId(acc.page_id || REAL_PILOT_PAGE_ID);
+    setPageName(acc.page_name || REAL_PILOT_PAGE_NAME);
     setAccessToken('');
     window.scrollTo({ top: 0, behavior: 'smooth' });
-  }
-
-  async function handleToggleMode(acc: SocialAccount) {
-    const isSim = isAccountSimulation(acc);
-    if (isSim) {
-      handleStartEdit(acc);
-      onNotify('أدخل رمز الوصول الممدد الحقيقي (EAA...) ثم اضغط «ربط وحفظ الصفحة»');
-      return;
-    }
-    try {
-      await apiRequest(`/api/v1/workspaces/${workspaceId}/social-accounts`, token, {
-        method: 'POST',
-        body: JSON.stringify({
-          platform: acc.platform,
-          page_id: acc.page_id,
-          page_name: acc.page_name || 'أثر طيب - لا ينقطع',
-          access_token: 'MOCK_META_PAGE_TOKEN_ATHAR'
-        })
-      });
-      onNotify('تم تبديل الصفحة إلى وضع المحاكاة الآمن (MOCK)');
-      await onRefresh();
-    } catch (err) {
-      onNotify(err instanceof Error ? err.message : 'تعذر تبديل وضع الصفحة', true);
-    }
   }
 
   async function handleDirectTestPost(overrideAccountId?: string) {
     const targetId = overrideAccountId || testAccountId;
     const useDraft = targetId === '__draft__' || !targetId;
     const targetAcc = !useDraft ? accounts.find((a) => a.id === targetId) : undefined;
-    const cleanMsg = testMessage.trim() || 'أثر طيب - لا ينقطع: رسالة اختبار النشر الآلي عبر منصة أثر';
+    const cleanMsg =
+      testMessage.trim() || 'أثر طيب - لا ينقطع: منشور تجريبي مباشر عبر منصة أثر للتحقق من الربط مع فيسبوك.';
 
     if (useDraft && (!pageId.trim() || !accessToken.trim())) {
       setTestResult({
@@ -239,41 +234,90 @@ export const SchedulerView: React.FC<SchedulerViewProps> = ({
     }
   }
 
-  async function handleCreateSchedule(publishNow: boolean) {
+  function handleStartEditSchedule(s: ScheduleItem) {
+    setEditingScheduleId(s.id);
+    setSelectedAccountId(s.social_account_id || accounts[0]?.id || '');
+    setSelectedContentId(s.content_id || '');
+    setRecurrence(s.recurrence_rule || 'daily');
+    setScheduledFor(utcIsoToAdenInput(s.scheduled_for));
+  }
+
+  async function handleSaveOrPublishSchedule(publishNow: boolean) {
     const targetAccountId = selectedAccountId || accounts[0]?.id;
     if (!targetAccountId) {
-      onNotify('يرجى ربط صفحة فيسبوك أو إنستغرام أولاً', true);
+      onNotify('يرجى ربط الصفحة الحقيقية (1451526404715614) أولاً', true);
+      return;
+    }
+    if (verifiedItems.length === 0) {
+      onNotify('لا يوجد محتوى معتمد شرعياً (موثق) للنشر في المكتبة', true);
       return;
     }
     setScheduling(true);
     try {
-      const res = await apiRequest<{ execution?: { success: boolean; message: string } }>(
-        `/api/v1/workspaces/${workspaceId}/schedules`,
-        token,
-        {
-          method: 'POST',
+      const scheduledIso = adenInputToUtcIso(scheduledFor);
+      if (editingScheduleId && !publishNow) {
+        await apiRequest(`/api/v1/workspaces/${workspaceId}/schedules/${editingScheduleId}`, token, {
+          method: 'PATCH',
           body: JSON.stringify({
             content_id: selectedContentId || null,
             social_account_id: targetAccountId,
             card_design_id: selectedCardId || attachedCardId || null,
-            scheduled_for: new Date(scheduledFor).toISOString(),
+            scheduled_for: scheduledIso,
             recurrence_rule: recurrence,
-            publish_now: publishNow
+            status: 'pending'
           })
+        });
+        onNotify('تم تحديث قاعدة الجدولة على الخادم بنجاح');
+      } else {
+        const res = await apiRequest<{ execution?: { success: boolean; message: string } }>(
+          `/api/v1/workspaces/${workspaceId}/schedules`,
+          token,
+          {
+            method: 'POST',
+            body: JSON.stringify({
+              content_id: selectedContentId || null,
+              social_account_id: targetAccountId,
+              card_design_id: selectedCardId || attachedCardId || null,
+              scheduled_for: scheduledIso,
+              recurrence_rule: recurrence,
+              publish_now: publishNow
+            })
+          }
+        );
+        if (publishNow && res.execution) {
+          onNotify(res.execution.message, !res.execution.success);
+        } else {
+          onNotify('تمت جدولة المنشور في محرك أثر الآلي بنجاح');
         }
-      );
+      }
       if (attachedCardId) onClearAttachedCard();
       setSelectedCardId('');
-      if (publishNow && res.execution) {
-        onNotify(res.execution.message, !res.execution.success);
-      } else {
-        onNotify('تمت جدولة المنشور في محرك أثر الآلي');
-      }
+      setEditingScheduleId(null);
       await onRefresh();
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : 'فشل إنشاء الجدولة', true);
+      onNotify(err instanceof Error ? err.message : 'فشل حفظ مهمة الجدولة', true);
     } finally {
       setScheduling(false);
+    }
+  }
+
+  async function handleProcessDueNow() {
+    setProcessingDue(true);
+    try {
+      const res = await apiRequest<{ processed?: number; published?: number; failed?: number }>(
+        `/api/v1/workspaces/${workspaceId}/schedules/process-due`,
+        token,
+        { method: 'POST' }
+      );
+      onNotify(
+        `تم فحص المستحقات: معالجة ${res.processed || 0} · نُشر ${res.published || 0} · فشل ${res.failed || 0}`,
+        (res.failed || 0) > 0 && (res.published || 0) === 0
+      );
+      await onRefresh();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'تعذر تشغيل فحص المستحقات', true);
+    } finally {
+      setProcessingDue(false);
     }
   }
 
@@ -296,7 +340,10 @@ export const SchedulerView: React.FC<SchedulerViewProps> = ({
       await apiRequest(`/api/v1/workspaces/${workspaceId}/schedules/${scheduleId}`, token, {
         method: 'DELETE'
       });
-      onNotify('تم إلغاء مهمة الجدولة');
+      if (editingScheduleId === scheduleId) {
+        setEditingScheduleId(null);
+      }
+      onNotify('تم إلغاء وحذف مهمة الجدولة');
       await onRefresh();
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'تعذر الإلغاء', true);
@@ -314,12 +361,12 @@ export const SchedulerView: React.FC<SchedulerViewProps> = ({
                 <Link2 className="w-4 h-4 text-[#14532d]" />
                 <span>
                   {editingAccountId
-                    ? 'تعديل بيانات الصفحة والرمز'
-                    : 'ربط وحفظ صفحة فيسبوك (Meta Graph API v21.0)'}
+                    ? 'تحديث بيانات صفحة أثر طيب والرمز الممدد'
+                    : 'ربط وحفظ صفحة فيسبوك الحقيقية (Meta Graph API v21.0)'}
                 </span>
               </h2>
               <p className="text-xs text-slate-500 mt-1">
-                تُشفر جميع رموز الوصول على الخادم ولا يُعرض الرمز كاملاً بعد الحفظ.
+                تُشفر جميع رموز الوصول على الخادم السحابي ولا يُعرض الرمز كاملاً بعد الحفظ.
               </p>
             </div>
             {editingAccountId && (
@@ -327,8 +374,8 @@ export const SchedulerView: React.FC<SchedulerViewProps> = ({
                 type="button"
                 onClick={() => {
                   setEditingAccountId(null);
-                  setPageId('');
-                  setPageName('');
+                  setPageId(REAL_PILOT_PAGE_ID);
+                  setPageName(REAL_PILOT_PAGE_NAME);
                   setAccessToken('');
                 }}
                 className="px-2.5 py-1 text-xs font-medium bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-lg shrink-0"
@@ -361,7 +408,7 @@ export const SchedulerView: React.FC<SchedulerViewProps> = ({
                   dir="ltr"
                   value={pageId}
                   onChange={(e) => setPageId(e.target.value)}
-                  placeholder="104829103847100"
+                  placeholder={REAL_PILOT_PAGE_ID}
                   className="w-full px-3 py-2 text-xs text-left bg-white border border-slate-300 rounded-lg font-mono-nums"
                 />
               </div>
@@ -369,13 +416,13 @@ export const SchedulerView: React.FC<SchedulerViewProps> = ({
 
             <div>
               <label className="block text-xs font-medium text-slate-700 mb-1">
-                اسم الصفحة (اختياري — الافتراضي: أثر طيب - لا ينقطع)
+                اسم الصفحة (اختياري — الافتراضي: {REAL_PILOT_PAGE_NAME})
               </label>
               <input
                 type="text"
                 value={pageName}
                 onChange={(e) => setPageName(e.target.value)}
-                placeholder="أثر طيب - لا ينقطع"
+                placeholder={REAL_PILOT_PAGE_NAME}
                 className="w-full px-3 py-2 text-xs bg-white border border-slate-300 rounded-lg"
               />
             </div>
@@ -391,7 +438,7 @@ export const SchedulerView: React.FC<SchedulerViewProps> = ({
                   dir="ltr"
                   value={accessToken}
                   onChange={(e) => setAccessToken(e.target.value)}
-                  placeholder="EAA... (أو رمز ممدد لصفحة فيسبوك)"
+                  placeholder="EAA..."
                   className="flex-1 px-3 py-2 text-xs text-left bg-white border border-slate-300 rounded-lg font-mono-nums"
                 />
                 <button
@@ -423,7 +470,7 @@ export const SchedulerView: React.FC<SchedulerViewProps> = ({
               <span>اختبار منشور تجريبي مباشر</span>
             </h3>
             <p className="text-xs text-slate-500 mt-1">
-              يرسل طلباً فورياً لاختبار النشر المباشر لصفحة «أثر طيب - لا ينقطع» وعرض نتيجة الخادم.
+              يرسل طلباً فورياً إلى Meta Graph API v21.0 لصفحة «أثر طيب - لا ينقطع» ({REAL_PILOT_PAGE_ID}).
             </p>
           </div>
 
@@ -437,8 +484,7 @@ export const SchedulerView: React.FC<SchedulerViewProps> = ({
               >
                 {accounts.map((acc) => (
                   <option key={acc.id} value={acc.id}>
-                    {acc.page_name || 'أثر طيب - لا ينقطع'} ({acc.page_id} ·{' '}
-                    {isAccountSimulation(acc) ? 'محاكاة' : 'حقيقي'})
+                    {acc.page_name || REAL_PILOT_PAGE_NAME} ({acc.page_id})
                   </option>
                 ))}
                 <option value="__draft__">استخدام المعرّف والرمز المدخلين في النموذج</option>
@@ -493,12 +539,12 @@ export const SchedulerView: React.FC<SchedulerViewProps> = ({
         </h3>
         {accounts.length === 0 ? (
           <p className="text-sm text-slate-500 py-8 text-center">
-            لم يتم ربط أي صفحة بعد. أضف معرّف الصفحة والتوكن من النموذج أعلاه.
+            لم يتم ربط أي صفحة بعد. أضف معرّف الصفحة ({REAL_PILOT_PAGE_ID}) والتوكن من النموذج أعلاه.
           </p>
         ) : (
           <div className="space-y-3 mt-3">
             {accounts.map((acc) => {
-              const isSim = isAccountSimulation(acc);
+              const pendingToken = isAccountPendingToken(acc);
               return (
                 <div
                   key={acc.id}
@@ -506,13 +552,13 @@ export const SchedulerView: React.FC<SchedulerViewProps> = ({
                 >
                   <div className="flex flex-wrap items-start justify-between gap-2">
                     <div>
-                      <p className="text-sm font-bold text-slate-900">{acc.page_name || 'أثر طيب - لا ينقطع'}</p>
+                      <p className="text-sm font-bold text-slate-900">{acc.page_name || REAL_PILOT_PAGE_NAME}</p>
                       <p className="text-xs text-slate-500 font-mono-nums mt-0.5">
-                        {acc.platform} · Page ID: {acc.page_id} · تم حفظ الرمز بنجاح ({acc.token_hint})
+                        {acc.platform} · Page ID: {acc.page_id} · {acc.token_hint}
                       </p>
                     </div>
-                    <span className={`text-xs font-bold ${isSim ? 'text-[#B45309]' : 'text-[#16A34A]'}`}>
-                      {isSim ? 'وضع المحاكاة (MOCK)' : 'مرتبط حقيقي · جاهز للنشر'}
+                    <span className={`text-xs font-bold ${pendingToken ? 'text-[#B45309]' : 'text-[#16A34A]'}`}>
+                      {pendingToken ? 'بانتظار حفظ الرمز الممدد (EAA...)' : 'مرتبط حقيقي · جاهز للنشر'}
                     </span>
                   </div>
                   <div className="flex flex-wrap items-center gap-2">
@@ -527,19 +573,11 @@ export const SchedulerView: React.FC<SchedulerViewProps> = ({
                     </button>
                     <button
                       type="button"
-                      onClick={() => handleStartEdit(acc)}
+                      onClick={() => handleStartEditAccount(acc)}
                       className="px-3 py-1.5 text-xs font-medium bg-white border border-slate-200 hover:bg-slate-100 text-slate-800 rounded-lg flex items-center gap-1 whitespace-nowrap"
                     >
                       <Pencil className="w-3.5 h-3.5" />
-                      <span>تعديل الرمز/المعرّف</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => handleToggleMode(acc)}
-                      className="px-3 py-1.5 text-xs font-medium bg-white border border-slate-200 hover:bg-slate-100 text-slate-800 rounded-lg flex items-center gap-1 whitespace-nowrap"
-                    >
-                      <RefreshCw className="w-3.5 h-3.5" />
-                      <span>{isSim ? 'تبديل إلى حقيقي' : 'تبديل وضع المحاكاة/الحقيقي'}</span>
+                      <span>تحديث الرمز الممدد</span>
                     </button>
                     <button
                       type="button"
@@ -557,31 +595,56 @@ export const SchedulerView: React.FC<SchedulerViewProps> = ({
         )}
       </section>
 
-      {/* Create Schedule */}
+      {/* Create / Update Schedule (Verified Content Only) */}
       <section className="bg-white border border-emerald-950/10 rounded-xl p-6 space-y-4">
-        <div className="flex items-center justify-between pb-3 border-b border-slate-100">
+        <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-slate-100">
           <div>
             <h3 className="text-base font-bold text-slate-900 flex items-center gap-2">
               <CalendarClock className="w-4 h-4 text-[#14532d]" />
-              <span>إنشاء مهمة نشر آلية (ATHAR ENGINE)</span>
+              <span>
+                {editingScheduleId
+                  ? 'تحديث مهمة الجدولة الآلية'
+                  : 'إنشاء قاعدة جدولة جديدة للنشر الآلي (ATHAR ENGINE)'}
+              </span>
             </h3>
             <p className="text-xs text-slate-500 mt-0.5">
-              يختار المحرك المحتوى الموثق فقط ويتجنب تكرار آخر المنشورات عند تفعيل الاختيار التلقائي.
+              يختار المحرك المحتوى الموثق فقط ويتجنب تكرار آخر المنشورات، وتُحسب المواعيد بتوقيت Asia/Aden.
             </p>
           </div>
-          {(selectedCardId || attachedCardId) && (
-            <button
-              type="button"
-              onClick={() => {
-                setSelectedCardId('');
-                onClearAttachedCard();
-              }}
-              className="text-xs text-[#b45309] font-semibold hover:underline"
-            >
-              بطاقة مرفقة جاهزة (إزالة الإرفاق)
-            </button>
-          )}
+          <div className="flex items-center gap-2">
+            {editingScheduleId && (
+              <button
+                type="button"
+                onClick={() => {
+                  setEditingScheduleId(null);
+                  setSelectedContentId('');
+                }}
+                className="px-3 py-1.5 text-xs font-medium bg-slate-100 hover:bg-slate-200 text-slate-800 rounded-lg"
+              >
+                إلغاء التعديل
+              </button>
+            )}
+            {(selectedCardId || attachedCardId) && (
+              <button
+                type="button"
+                onClick={() => {
+                  setSelectedCardId('');
+                  onClearAttachedCard();
+                }}
+                className="text-xs text-[#b45309] font-semibold hover:underline"
+              >
+                بطاقة مرفقة جاهزة (إزالة الإرفاق)
+              </button>
+            )}
+          </div>
         </div>
+
+        {verifiedItems.length === 0 && (
+          <div className="p-3.5 rounded-lg bg-amber-50 border border-amber-200 text-amber-900 text-xs leading-relaxed">
+            تنبيه: لا يوجد نص معتمد شرعياً (موثق) في مكتبة المحتوى حالياً. يرجى اعتماد نص واحد على الأقل من تبويب
+            «مكتبة المحتوى» أو «المدقق الشرعي» لتفعيل الجدولة والنشر الآلي.
+          </div>
+        )}
 
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
           <div>
@@ -593,23 +656,25 @@ export const SchedulerView: React.FC<SchedulerViewProps> = ({
             >
               {accounts.map((acc) => (
                 <option key={acc.id} value={acc.id}>
-                  {acc.page_name} ({acc.platform})
+                  {acc.page_name || REAL_PILOT_PAGE_NAME} ({acc.page_id})
                 </option>
               ))}
             </select>
           </div>
 
           <div>
-            <label className="block text-xs font-medium text-slate-700 mb-1">المحتوى الموثق</label>
+            <label className="block text-xs font-medium text-slate-700 mb-1">
+              المحتوى الموثق ({verifiedItems.length} متاح)
+            </label>
             <select
               value={selectedContentId}
               onChange={(e) => setSelectedContentId(e.target.value)}
               className="w-full px-3 py-2 text-xs bg-white border border-slate-300 rounded-lg"
             >
-              <option value="">اختيار ذكي تلقائي (الأقل نشراً والأقدم)</option>
+              <option value="">اختيار ذكي تلقائي (الأقل نشراً والأقدم من الموثق)</option>
               {verifiedItems.map((item) => (
                 <option key={item.id} value={item.id}>
-                  {item.title}
+                  [{CATEGORY_LABELS[item.category] || item.category}] {item.title}
                 </option>
               ))}
             </select>
@@ -631,7 +696,7 @@ export const SchedulerView: React.FC<SchedulerViewProps> = ({
           </div>
 
           <div>
-            <label className="block text-xs font-medium text-slate-700 mb-1">وقت النشر الأول</label>
+            <label className="block text-xs font-medium text-slate-700 mb-1">وقت النشر (Asia/Aden)</label>
             <input
               type="datetime-local"
               dir="ltr"
@@ -663,29 +728,41 @@ export const SchedulerView: React.FC<SchedulerViewProps> = ({
         <div className="flex flex-wrap items-center justify-end gap-2 pt-2">
           <button
             type="button"
-            disabled={scheduling}
-            onClick={() => handleCreateSchedule(false)}
-            className="px-4 py-2 text-xs font-semibold bg-slate-100 hover:bg-slate-200 text-slate-900 rounded-lg whitespace-nowrap shrink-0"
+            disabled={scheduling || verifiedItems.length === 0 || accounts.length === 0}
+            onClick={() => handleSaveOrPublishSchedule(false)}
+            className="px-4 py-2 text-xs font-semibold bg-slate-100 hover:bg-slate-200 disabled:opacity-50 text-slate-900 rounded-lg whitespace-nowrap shrink-0"
           >
-            إضافة إلى طابور الجدولة
+            {editingScheduleId ? 'حفظ تعديلات الجدولة' : 'حفظ الجدولة في الخادم'}
           </button>
-          <button
-            type="button"
-            disabled={scheduling}
-            onClick={() => handleCreateSchedule(true)}
-            className="px-4 py-2 text-xs font-semibold bg-[#14532d] hover:bg-[#114525] text-white rounded-lg flex items-center gap-1.5 whitespace-nowrap shrink-0"
-          >
-            <Send className="w-3.5 h-3.5" />
-            <span>نشر فوري الآن</span>
-          </button>
+          {!editingScheduleId && (
+            <button
+              type="button"
+              disabled={scheduling || verifiedItems.length === 0 || accounts.length === 0}
+              onClick={() => handleSaveOrPublishSchedule(true)}
+              className="px-4 py-2 text-xs font-semibold bg-[#14532d] hover:bg-[#114525] disabled:opacity-50 text-white rounded-lg flex items-center gap-1.5 whitespace-nowrap shrink-0"
+            >
+              <Send className="w-3.5 h-3.5" />
+              <span>نشر فوري الآن</span>
+            </button>
+          )}
         </div>
       </section>
 
       {/* Schedule Queue Table */}
       <section className="bg-white border border-emerald-950/10 rounded-xl p-6">
-        <h3 className="text-base font-bold text-slate-900 pb-3 border-b border-slate-100">
-          طابور المهام المجدولة ({schedules.length})
-        </h3>
+        <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-slate-100">
+          <h3 className="text-base font-bold text-slate-900">طابور النشر الآلي ({schedules.length})</h3>
+          <button
+            type="button"
+            disabled={processingDue}
+            onClick={handleProcessDueNow}
+            className="px-3 py-1.5 text-xs font-semibold bg-[#b45309] hover:bg-[#92400e] disabled:opacity-50 text-white rounded-lg flex items-center gap-1.5 whitespace-nowrap"
+          >
+            <Play className="w-3.5 h-3.5" />
+            <span>{processingDue ? 'جاري الفحص...' : 'فحص وتشغيل المستحقات الآن'}</span>
+          </button>
+        </div>
+
         {schedules.length === 0 ? (
           <p className="text-sm text-slate-500 py-8 text-center">لا توجد مهام مجدولة حالياً.</p>
         ) : (
@@ -696,7 +773,7 @@ export const SchedulerView: React.FC<SchedulerViewProps> = ({
                   <th className="py-2.5 font-medium">المحتوى</th>
                   <th className="py-2.5 font-medium">الصفحة</th>
                   <th className="py-2.5 font-medium">التكرار</th>
-                  <th className="py-2.5 font-medium">الموعد</th>
+                  <th className="py-2.5 font-medium">موعد التنفيذ (Asia/Aden)</th>
                   <th className="py-2.5 font-medium">الحالة</th>
                   <th className="py-2.5 font-medium text-left">إجراءات</th>
                 </tr>
@@ -705,11 +782,14 @@ export const SchedulerView: React.FC<SchedulerViewProps> = ({
                 {schedules.map((s) => (
                   <tr key={s.id} className="hover:bg-slate-50">
                     <td className="py-3 font-medium text-slate-900">
-                      {s.content_title || 'اختيار ذكي تلقائي'}
+                      {s.content_title || 'اختيار ذكي تلقائي (من الموثق)'}
                     </td>
-                    <td className="py-3 text-slate-600">{s.page_name || '—'}</td>
-                    <td className="py-3 text-slate-600">{RECURRENCE_LABELS[s.recurrence_rule]}</td>
-                    <td className="py-3 text-slate-600 tabular-nums">{formatDateTimeAr(s.scheduled_for)}</td>
+                    <td className="py-3 text-slate-700 font-medium">
+                      {s.page_name || REAL_PILOT_PAGE_NAME}
+                      {s.page_id ? ` (${s.page_id})` : ''}
+                    </td>
+                    <td className="py-3 text-slate-600">{RECURRENCE_LABELS[s.recurrence_rule] || s.recurrence_rule}</td>
+                    <td className="py-3 text-slate-600 tabular-nums">{formatAdenDateTime(s.scheduled_for)}</td>
                     <td className="py-3">
                       <span
                         className={`font-semibold ${
@@ -732,13 +812,22 @@ export const SchedulerView: React.FC<SchedulerViewProps> = ({
                     <td className="py-3 text-left">
                       <div className="inline-flex items-center gap-2">
                         {s.status !== 'published' && (
-                          <button
-                            type="button"
-                            onClick={() => handlePublishNow(s.id)}
-                            className="text-[#14532d] font-semibold hover:underline"
-                          >
-                            تنفيذ الآن
-                          </button>
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => handlePublishNow(s.id)}
+                              className="text-[#14532d] font-semibold hover:underline"
+                            >
+                              تنفيذ الآن
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleStartEditSchedule(s)}
+                              className="text-slate-600 hover:text-slate-900 font-medium"
+                            >
+                              تعديل
+                            </button>
+                          </>
                         )}
                         <button
                           type="button"

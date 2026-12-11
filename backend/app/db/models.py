@@ -143,7 +143,7 @@ class PublishSchedule(Base):
     __tablename__ = "publish_schedule"
     __table_args__ = (
         CheckConstraint(
-            "recurrence_rule IN ('once', 'daily', 'weekly', 'fajr_adhkar', 'evening_adhkar', 'friday_special')",
+            "recurrence_rule IN ('once', 'daily', 'weekly', 'fajr_adhkar', 'morning_adhkar', 'evening_adhkar', 'friday_special')",
             name="ck_sched_recurrence",
         ),
         CheckConstraint(

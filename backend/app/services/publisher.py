@@ -1,5 +1,8 @@
+import base64
+import logging
 from datetime import datetime, timedelta, timezone
-from typing import Optional, Tuple
+from typing import Dict, Optional, Tuple
+from zoneinfo import ZoneInfo
 
 import httpx
 from sqlalchemy import asc, func
@@ -16,12 +19,39 @@ from app.db.models import (
     Workspace,
 )
 
+logger = logging.getLogger("athar.scheduler")
+
+
+def ensure_utc(dt: datetime) -> datetime:
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def get_workspace_today_start_utc(tz_name: str) -> datetime:
+    tz_label = (tz_name or "Asia/Aden").strip() or "Asia/Aden"
+    try:
+        tz = ZoneInfo(tz_label)
+    except Exception:
+        tz = timezone(timedelta(hours=3))  # Asia/Aden UTC+03:00 fallback
+    local_now = datetime.now(tz)
+    local_midnight = local_now.replace(hour=0, minute=0, second=0, microsecond=0)
+    return local_midnight.astimezone(timezone.utc)
+
 
 def compute_next_schedule(current: datetime, rule: str) -> Optional[datetime]:
-    if rule in {"daily", "fajr_adhkar", "evening_adhkar"}:
-        return current + timedelta(days=1)
+    base = ensure_utc(current)
+    now = datetime.now(timezone.utc)
+    if rule in {"daily", "fajr_adhkar", "morning_adhkar", "evening_adhkar"}:
+        nxt = base + timedelta(days=1)
+        while nxt <= now:
+            nxt += timedelta(days=1)
+        return nxt
     if rule in {"weekly", "friday_special"}:
-        return current + timedelta(days=7)
+        nxt = base + timedelta(days=7)
+        while nxt <= now:
+            nxt += timedelta(days=7)
+        return nxt
     return None
 
 
@@ -45,6 +75,9 @@ async def dispatch_to_meta(
     except ValueError:
         return False, "", "تعذر فك تشفير رمز الوصول الخاص بالصفحة"
 
+    if not plain_token or plain_token == "PENDING_REAL_PAGE_TOKEN":
+        return False, "", "لم يتم حفظ رمز وصول حقيقي للصفحة بعد. يرجى إدخال رمز الوصول الممدد وحفظه أولاً."
+
     if plain_token.startswith(("MOCK_", "TEST_", "DEMO_")):
         sim_id = f"{social.page_id}_{int(datetime.now(timezone.utc).timestamp())}"
         return True, sim_id, ""
@@ -52,8 +85,16 @@ async def dispatch_to_meta(
     settings = get_settings()
     version = settings.META_GRAPH_API_VERSION
     try:
-        async with httpx.AsyncClient(timeout=20.0) as client:
-            if rendered_image_url.startswith("http"):
+        async with httpx.AsyncClient(timeout=25.0) as client:
+            if rendered_image_url.startswith("data:image/") and "," in rendered_image_url:
+                b64_part = rendered_image_url.split(",", 1)[1]
+                img_bytes = base64.b64decode(b64_part)
+                resp = await client.post(
+                    f"https://graph.facebook.com/{version}/{social.page_id}/photos",
+                    data={"caption": message, "access_token": plain_token},
+                    files={"source": ("athar-card.png", img_bytes, "image/png")},
+                )
+            elif rendered_image_url.startswith("http"):
                 resp = await client.post(
                     f"https://graph.facebook.com/{version}/{social.page_id}/photos",
                     data={"url": rendered_image_url, "caption": message, "access_token": plain_token},
@@ -88,7 +129,7 @@ async def execute_schedule_item(
     if not bypass_engine_check and workspace.engine_status != "running":
         return False, "محرك النشر متوقف أو في حالة إيقاف مؤقت", ""
 
-    today_start = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
+    today_start = get_workspace_today_start_utc(workspace.timezone)
     today_count = (
         db.query(func.count(PublishLog.id))
         .filter(
@@ -108,7 +149,21 @@ async def execute_schedule_item(
         .first()
     )
     if not social or social.connection_status != "connected":
-        return False, "الحساب الاجتماعي غير متصل", ""
+        now = datetime.now(timezone.utc)
+        schedule.status = "failed"
+        schedule.retry_count += 1
+        db.add(
+            PublishLog(
+                workspace_id=workspace.id,
+                schedule_id=schedule.id,
+                social_account_id=social.id if social else schedule.social_account_id,
+                status="failed",
+                error_message="الصفحة غير متصلة بعد أو لم يُحفظ رمز الوصول الممدد الحقيقي",
+                published_at=now,
+            )
+        )
+        db.commit()
+        return False, "الصفحة غير متصلة بعد أو لم يُحفظ رمز الوصول الحقيقي", ""
 
     content: Optional[ContentItem] = None
     if schedule.content_id:
@@ -183,6 +238,7 @@ async def execute_schedule_item(
                 )
             )
         db.commit()
+        logger.info("Published schedule %s to page %s (post_id=%s)", schedule.id, social.page_id, post_id)
         return True, "تم النشر بنجاح", post_id
 
     schedule.status = "failed"
@@ -198,22 +254,40 @@ async def execute_schedule_item(
         )
     )
     db.commit()
+    logger.warning("Failed schedule %s for page %s: %s", schedule.id, social.page_id, error_msg)
     return False, error_msg, ""
 
 
-async def run_due_schedules_tick(db: Session) -> None:
+async def run_due_schedules_tick(db: Session, workspace_id: Optional[str] = None) -> Dict[str, int]:
     now = datetime.now(timezone.utc)
-    due = (
-        db.query(PublishSchedule.id)
+    query = (
+        db.query(PublishSchedule)
         .join(Workspace, Workspace.id == PublishSchedule.workspace_id)
         .filter(
             PublishSchedule.status == "pending",
-            PublishSchedule.scheduled_for <= now,
             Workspace.engine_status == "running",
         )
-        .order_by(asc(PublishSchedule.scheduled_for))
-        .limit(10)
-        .all()
     )
-    for (sched_id,) in due:
-        await execute_schedule_item(db, sched_id, bypass_engine_check=False)
+    if workspace_id:
+        query = query.filter(PublishSchedule.workspace_id == workspace_id)
+
+    candidates = query.order_by(asc(PublishSchedule.scheduled_for)).limit(25).all()
+    due_ids = [row.id for row in candidates if ensure_utc(row.scheduled_for) <= now][:10]
+
+    published = 0
+    failed = 0
+    for sched_id in due_ids:
+        ok, _, _ = await execute_schedule_item(db, sched_id, bypass_engine_check=False)
+        if ok:
+            published += 1
+        else:
+            failed += 1
+
+    if due_ids:
+        logger.info(
+            "Scheduler tick processed=%d published=%d failed=%d",
+            len(due_ids),
+            published,
+            failed,
+        )
+    return {"processed": len(due_ids), "published": published, "failed": failed}

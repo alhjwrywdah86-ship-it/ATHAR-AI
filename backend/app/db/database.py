@@ -2,7 +2,7 @@ import json
 from datetime import datetime, timedelta, timezone
 from typing import Generator
 
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, text
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.config import get_settings
@@ -17,6 +17,10 @@ from app.db.models import (
     Workspace,
 )
 
+REAL_PILOT_PAGE_ID = "1451526404715614"
+REAL_PILOT_PAGE_NAME = "أثر طيب - لا ينقطع"
+LEGACY_DEMO_PAGE_ID = "104829103847100"
+
 settings = get_settings()
 connect_args = {"check_same_thread": False} if settings.DATABASE_URL.startswith("sqlite") else {}
 engine = create_engine(settings.DATABASE_URL, connect_args=connect_args, pool_pre_ping=True)
@@ -25,6 +29,18 @@ SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 
 def init_db() -> None:
     Base.metadata.create_all(bind=engine)
+    if not settings.DATABASE_URL.startswith("sqlite"):
+        try:
+            with engine.begin() as conn:
+                conn.execute(text("ALTER TABLE publish_schedule DROP CONSTRAINT IF EXISTS ck_sched_recurrence"))
+                conn.execute(
+                    text(
+                        "ALTER TABLE publish_schedule ADD CONSTRAINT ck_sched_recurrence "
+                        "CHECK (recurrence_rule IN ('once', 'daily', 'weekly', 'fajr_adhkar', 'morning_adhkar', 'evening_adhkar', 'friday_special'))"
+                    )
+                )
+        except Exception:
+            pass
 
 
 def get_db() -> Generator[Session, None, None]:
@@ -33,6 +49,59 @@ def get_db() -> Generator[Session, None, None]:
         yield db
     finally:
         db.close()
+
+
+def migrate_legacy_page_bindings(db: Session, workspace_id: str) -> None:
+    """Reassign any schedules/logs tied to legacy demo page 104829103847100 to real page 1451526404715614."""
+    legacy_accounts = (
+        db.query(SocialAccount)
+        .filter(SocialAccount.workspace_id == workspace_id, SocialAccount.page_id == LEGACY_DEMO_PAGE_ID)
+        .all()
+    )
+    real_acc = (
+        db.query(SocialAccount)
+        .filter(SocialAccount.workspace_id == workspace_id, SocialAccount.page_id == REAL_PILOT_PAGE_ID)
+        .first()
+    )
+
+    changed = False
+    if real_acc and (not real_acc.page_name or "وضع المحاكاة" in real_acc.page_name):
+        real_acc.page_name = REAL_PILOT_PAGE_NAME
+        changed = True
+
+    if legacy_accounts:
+        if real_acc:
+            for legacy in legacy_accounts:
+                db.query(PublishSchedule).filter(
+                    PublishSchedule.workspace_id == workspace_id,
+                    PublishSchedule.social_account_id == legacy.id,
+                ).update({"social_account_id": real_acc.id}, synchronize_session=False)
+                db.query(PublishLog).filter(
+                    PublishLog.workspace_id == workspace_id,
+                    PublishLog.social_account_id == legacy.id,
+                ).update({"social_account_id": real_acc.id}, synchronize_session=False)
+                db.delete(legacy)
+                changed = True
+        else:
+            primary = legacy_accounts[0]
+            primary.page_id = REAL_PILOT_PAGE_ID
+            primary.page_name = REAL_PILOT_PAGE_NAME
+            primary.connection_status = "disconnected"
+            primary.encrypted_access_token = encrypt_social_token("PENDING_REAL_PAGE_TOKEN")
+            changed = True
+            for extra in legacy_accounts[1:]:
+                db.query(PublishSchedule).filter(
+                    PublishSchedule.workspace_id == workspace_id,
+                    PublishSchedule.social_account_id == extra.id,
+                ).update({"social_account_id": primary.id}, synchronize_session=False)
+                db.query(PublishLog).filter(
+                    PublishLog.workspace_id == workspace_id,
+                    PublishLog.social_account_id == extra.id,
+                ).update({"social_account_id": primary.id}, synchronize_session=False)
+                db.delete(extra)
+
+    if changed:
+        db.commit()
 
 
 SEED_ITEMS = [
@@ -143,11 +212,11 @@ def seed_pilot_workspace(db: Session, owner_user_id: str) -> Workspace:
     social = SocialAccount(
         workspace_id=ws.id,
         platform="facebook",
-        page_id="104829103847100",
-        page_name="أثر طيب | لا ينقطع (وضع المحاكاة)",
-        encrypted_access_token=encrypt_social_token("MOCK_META_PAGE_TOKEN_ATHAR"),
-        token_expires_at=now + timedelta(days=60),
-        connection_status="connected",
+        page_id=REAL_PILOT_PAGE_ID,
+        page_name=REAL_PILOT_PAGE_NAME,
+        encrypted_access_token=encrypt_social_token("PENDING_REAL_PAGE_TOKEN"),
+        token_expires_at=None,
+        connection_status="disconnected",
     )
     db.add(social)
     db.flush()
@@ -196,7 +265,7 @@ def seed_pilot_workspace(db: Session, owner_user_id: str) -> Workspace:
             workspace_id=ws.id,
             schedule_id=hist_sched.id,
             social_account_id=social.id,
-            platform_post_id="104829103847100_98234101",
+            platform_post_id=f"{REAL_PILOT_PAGE_ID}_seed_01",
             status="success",
             published_at=now - timedelta(hours=4),
         )

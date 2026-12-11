@@ -13,6 +13,10 @@ if (!fs.existsSync(DATA_DIR)) {
 const DB_PATH = path.join(DATA_DIR, 'athar.db');
 export const db = new DatabaseSync(DB_PATH);
 
+export const REAL_PILOT_PAGE_ID = '1451526404715614';
+export const REAL_PILOT_PAGE_NAME = 'أثر طيب - لا ينقطع';
+export const LEGACY_DEMO_PAGE_ID = '104829103847100';
+
 export function initDatabase(): void {
   db.exec('PRAGMA foreign_keys = ON;');
   db.exec('PRAGMA journal_mode = WAL;');
@@ -95,7 +99,7 @@ export function initDatabase(): void {
       social_account_id TEXT NOT NULL REFERENCES social_accounts(id) ON DELETE CASCADE,
       card_design_id TEXT REFERENCES card_designs(id) ON DELETE SET NULL,
       scheduled_for TEXT NOT NULL,
-      recurrence_rule TEXT NOT NULL DEFAULT 'once' CHECK (recurrence_rule IN ('once', 'daily', 'weekly', 'fajr_adhkar', 'evening_adhkar', 'friday_special')),
+      recurrence_rule TEXT NOT NULL DEFAULT 'once' CHECK (recurrence_rule IN ('once', 'daily', 'weekly', 'fajr_adhkar', 'morning_adhkar', 'evening_adhkar', 'friday_special')),
       status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'processing', 'published', 'failed', 'cancelled')),
       retry_count INTEGER NOT NULL DEFAULT 0,
       created_at TEXT NOT NULL
@@ -117,6 +121,85 @@ export function initDatabase(): void {
     CREATE INDEX IF NOT EXISTS idx_sched_ws ON publish_schedule(workspace_id, status, scheduled_for);
     CREATE INDEX IF NOT EXISTS idx_logs_ws ON publish_logs(workspace_id, published_at);
   `);
+
+  // Ensure existing SQLite DBs allow 'morning_adhkar' in publish_schedule
+  const tableRow = db
+    .prepare(`SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'publish_schedule'`)
+    .get() as { sql?: string } | undefined;
+  if (tableRow?.sql && !tableRow.sql.includes('morning_adhkar')) {
+    db.exec('PRAGMA foreign_keys = OFF;');
+    db.exec(`
+      CREATE TABLE publish_schedule_new (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+        content_id TEXT REFERENCES content_library(id) ON DELETE SET NULL,
+        social_account_id TEXT NOT NULL REFERENCES social_accounts(id) ON DELETE CASCADE,
+        card_design_id TEXT REFERENCES card_designs(id) ON DELETE SET NULL,
+        scheduled_for TEXT NOT NULL,
+        recurrence_rule TEXT NOT NULL DEFAULT 'once' CHECK (recurrence_rule IN ('once', 'daily', 'weekly', 'fajr_adhkar', 'morning_adhkar', 'evening_adhkar', 'friday_special')),
+        status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'processing', 'published', 'failed', 'cancelled')),
+        retry_count INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL
+      );
+      INSERT INTO publish_schedule_new SELECT * FROM publish_schedule;
+      DROP TABLE publish_schedule;
+      ALTER TABLE publish_schedule_new RENAME TO publish_schedule;
+      CREATE INDEX IF NOT EXISTS idx_sched_ws ON publish_schedule(workspace_id, status, scheduled_for);
+    `);
+    db.exec('PRAGMA foreign_keys = ON;');
+  }
+}
+
+export function migrateLegacyPageBindings(workspaceId: string): void {
+  const legacyAccounts = db
+    .prepare('SELECT id FROM social_accounts WHERE workspace_id = ? AND page_id = ?')
+    .all(workspaceId, LEGACY_DEMO_PAGE_ID) as Array<{ id: string }>;
+  const realAcc = db
+    .prepare('SELECT id, page_name FROM social_accounts WHERE workspace_id = ? AND page_id = ?')
+    .get(workspaceId, REAL_PILOT_PAGE_ID) as { id: string; page_name: string } | undefined;
+
+  if (realAcc && (!realAcc.page_name || realAcc.page_name.includes('وضع المحاكاة'))) {
+    db.prepare('UPDATE social_accounts SET page_name = ? WHERE id = ?').run(REAL_PILOT_PAGE_NAME, realAcc.id);
+  }
+
+  if (legacyAccounts.length > 0) {
+    if (realAcc) {
+      for (const legacy of legacyAccounts) {
+        db.prepare('UPDATE publish_schedule SET social_account_id = ? WHERE workspace_id = ? AND social_account_id = ?').run(
+          realAcc.id,
+          workspaceId,
+          legacy.id
+        );
+        db.prepare('UPDATE publish_logs SET social_account_id = ? WHERE workspace_id = ? AND social_account_id = ?').run(
+          realAcc.id,
+          workspaceId,
+          legacy.id
+        );
+        db.prepare('DELETE FROM social_accounts WHERE id = ?').run(legacy.id);
+      }
+    } else {
+      const primary = legacyAccounts[0];
+      db.prepare(`
+        UPDATE social_accounts
+        SET page_id = ?, page_name = ?, encrypted_access_token = ?, connection_status = 'disconnected'
+        WHERE id = ?
+      `).run(REAL_PILOT_PAGE_ID, REAL_PILOT_PAGE_NAME, encryptToken('PENDING_REAL_PAGE_TOKEN'), primary.id);
+      for (let i = 1; i < legacyAccounts.length; i++) {
+        const extra = legacyAccounts[i];
+        db.prepare('UPDATE publish_schedule SET social_account_id = ? WHERE workspace_id = ? AND social_account_id = ?').run(
+          primary.id,
+          workspaceId,
+          extra.id
+        );
+        db.prepare('UPDATE publish_logs SET social_account_id = ? WHERE workspace_id = ? AND social_account_id = ?').run(
+          primary.id,
+          workspaceId,
+          extra.id
+        );
+        db.prepare('DELETE FROM social_accounts WHERE id = ?').run(extra.id);
+      }
+    }
+  }
 }
 
 export function seedPilotWorkspaceForUser(userId: string): string {
@@ -135,18 +218,17 @@ export function seedPilotWorkspaceForUser(userId: string): string {
     now
   );
 
-  // Add a simulated demo Facebook page (encrypted) so the user can test scheduling right away
+  // Seed the real pilot Facebook Page ID awaiting user's Extended Page Access Token
   const socialId = crypto.randomUUID();
   db.prepare(`
     INSERT INTO social_accounts (id, workspace_id, platform, page_id, page_name, encrypted_access_token, token_expires_at, connection_status, created_at)
-    VALUES (?, ?, 'facebook', ?, ?, ?, ?, 'connected', ?)
+    VALUES (?, ?, 'facebook', ?, ?, ?, NULL, 'disconnected', ?)
   `).run(
     socialId,
     workspaceId,
-    '104829103847100',
-    'أثر طيب | لا ينقطع (بيئة المحاكاة الآمنة)',
-    encryptToken('MOCK_META_PAGE_TOKEN_ATHAR_PILOT'),
-    new Date(Date.now() + 60 * 24 * 60 * 60 * 1000).toISOString(),
+    REAL_PILOT_PAGE_ID,
+    REAL_PILOT_PAGE_NAME,
+    encryptToken('PENDING_REAL_PAGE_TOKEN'),
     now
   );
 
@@ -195,7 +277,7 @@ export function seedPilotWorkspaceForUser(userId: string): string {
     );
   });
 
-  // Seed 2 historical publish logs & 2 upcoming schedules
+  // Seed 2 historical publish logs & 2 upcoming schedules linked to real Page ID 1451526404715614
   const insertSchedule = db.prepare(`
     INSERT INTO publish_schedule (id, workspace_id, content_id, social_account_id, card_design_id, scheduled_for, recurrence_rule, status, retry_count, created_at)
     VALUES (?, ?, ?, ?, NULL, ?, ?, ?, 0, ?)
@@ -208,12 +290,12 @@ export function seedPilotWorkspaceForUser(userId: string): string {
   const histSchedId1 = crypto.randomUUID();
   const histTime1 = new Date(Date.now() - 14400000).toISOString();
   insertSchedule.run(histSchedId1, workspaceId, seededIds[0], socialId, histTime1, 'daily', 'published', histTime1);
-  insertPublishLog.run(crypto.randomUUID(), workspaceId, histSchedId1, socialId, '104829103847100_98234101', histTime1);
+  insertPublishLog.run(crypto.randomUUID(), workspaceId, histSchedId1, socialId, `${REAL_PILOT_PAGE_ID}_seed_01`, histTime1);
 
   const histSchedId2 = crypto.randomUUID();
   const histTime2 = new Date(Date.now() - 7200000).toISOString();
-  insertSchedule.run(histSchedId2, workspaceId, seededIds[5], socialId, histTime2, 'fajr_adhkar', 'published', histTime2);
-  insertPublishLog.run(crypto.randomUUID(), workspaceId, histSchedId2, socialId, '104829103847100_98234299', histTime2);
+  insertSchedule.run(histSchedId2, workspaceId, seededIds[5], socialId, histTime2, 'morning_adhkar', 'published', histTime2);
+  insertPublishLog.run(crypto.randomUUID(), workspaceId, histSchedId2, socialId, `${REAL_PILOT_PAGE_ID}_seed_02`, histTime2);
 
   // Upcoming scheduled tasks
   insertSchedule.run(

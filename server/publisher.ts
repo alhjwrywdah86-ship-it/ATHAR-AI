@@ -37,24 +37,60 @@ interface WorkspaceRow {
   id: string;
   name: string;
   dedication_note: string;
+  timezone: string;
   engine_status: string;
   daily_post_limit: number;
+}
+
+export function getWorkspaceTodayStartIso(tzName: string): string {
+  const tz = (tzName || 'Asia/Aden').trim() || 'Asia/Aden';
+  try {
+    const now = new Date();
+    const parts = new Intl.DateTimeFormat('en-CA', {
+      timeZone: tz,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit'
+    }).formatToParts(now);
+    const year = parts.find((p) => p.type === 'year')?.value;
+    const month = parts.find((p) => p.type === 'month')?.value;
+    const day = parts.find((p) => p.type === 'day')?.value;
+    if (year && month && day) {
+      // Asia/Aden is UTC+03:00 year-round (no DST)
+      if (tz === 'Asia/Aden') {
+        return new Date(`${year}-${month}-${day}T00:00:00+03:00`).toISOString();
+      }
+      const d = new Date(`${year}-${month}-${day}T00:00:00Z`);
+      if (!Number.isNaN(d.getTime())) return d.toISOString();
+    }
+  } catch {
+    // fallback below
+  }
+  const fallback = new Date();
+  fallback.setUTCHours(0, 0, 0, 0);
+  return fallback.toISOString();
 }
 
 function computeNextRunIso(currentIso: string, rule: string): string | null {
   const base = new Date(currentIso);
   if (Number.isNaN(base.getTime())) return null;
+  const now = Date.now();
 
   switch (rule) {
     case 'daily':
     case 'fajr_adhkar':
+    case 'morning_adhkar':
     case 'evening_adhkar': {
-      base.setUTCDate(base.getUTCDate() + 1);
+      do {
+        base.setUTCDate(base.getUTCDate() + 1);
+      } while (base.getTime() <= now);
       return base.toISOString();
     }
     case 'weekly':
     case 'friday_special': {
-      base.setUTCDate(base.getUTCDate() + 7);
+      do {
+        base.setUTCDate(base.getUTCDate() + 7);
+      } while (base.getTime() <= now);
       return base.toISOString();
     }
     default:
@@ -85,7 +121,10 @@ async function dispatchToMetaGraphApi(
     return { ok: false, error: 'تعذر فك تشفير رمز الوصول الخاص بالصفحة' };
   }
 
-  // Safe simulation mode when using demo/mock tokens
+  if (!plainToken || plainToken === 'PENDING_REAL_PAGE_TOKEN') {
+    return { ok: false, error: 'لم يتم حفظ رمز وصول حقيقي للصفحة بعد. يرجى ربط الصفحة برمز EAA الممدد.' };
+  }
+
   if (plainToken.startsWith('MOCK_') || plainToken.startsWith('TEST_') || plainToken.startsWith('DEMO_')) {
     return {
       ok: true,
@@ -151,12 +190,10 @@ export async function executeScheduleItem(scheduleId: string, bypassTimeCheck = 
     return { success: false, message: 'محرك النشر متوقف أو في حالة إيقاف مؤقت' };
   }
 
-  // Enforce daily post limit
-  const todayStart = new Date();
-  todayStart.setUTCHours(0, 0, 0, 0);
+  const todayStartIso = getWorkspaceTodayStartIso(workspace.timezone);
   const todayCountRow = db
     .prepare(`SELECT COUNT(*) AS cnt FROM publish_logs WHERE workspace_id = ? AND status = 'success' AND published_at >= ?`)
-    .get(workspace.id, todayStart.toISOString()) as { cnt: number };
+    .get(workspace.id, todayStartIso) as { cnt: number };
 
   if (todayCountRow.cnt >= workspace.daily_post_limit) {
     return { success: false, message: `تم بلوغ الحد اليومي للنشر (${workspace.daily_post_limit} منشورات)` };
@@ -164,7 +201,20 @@ export async function executeScheduleItem(scheduleId: string, bypassTimeCheck = 
 
   const social = db.prepare('SELECT * FROM social_accounts WHERE id = ? AND workspace_id = ?').get(schedule.social_account_id, workspace.id) as SocialRow | undefined;
   if (!social || social.connection_status !== 'connected') {
-    return { success: false, message: 'الحساب الاجتماعي غير متصل أو انتهت صلاحيته' };
+    const now = new Date().toISOString();
+    db.prepare(`UPDATE publish_schedule SET status = 'failed', retry_count = retry_count + 1 WHERE id = ?`).run(schedule.id);
+    db.prepare(`
+      INSERT INTO publish_logs (id, workspace_id, schedule_id, social_account_id, platform_post_id, status, error_message, published_at)
+      VALUES (?, ?, ?, ?, '', 'failed', ?, ?)
+    `).run(
+      crypto.randomUUID(),
+      workspace.id,
+      schedule.id,
+      social?.id || schedule.social_account_id,
+      'الصفحة غير متصلة بعد أو لم يُحفظ رمز الوصول الممدد الحقيقي',
+      now
+    );
+    return { success: false, message: 'الحساب الاجتماعي غير متصل أو لم يُحفظ رمز الوصول الحقيقي' };
   }
 
   // Pick content strictly from verified items
@@ -222,7 +272,6 @@ export async function executeScheduleItem(scheduleId: string, bypassTimeCheck = 
       VALUES (?, ?, ?, ?, ?, 'success', '', ?)
     `).run(crypto.randomUUID(), workspace.id, schedule.id, social.id, result.postId || '', now);
 
-    // Enqueue next occurrence if recurring
     const nextIso = computeNextRunIso(schedule.scheduled_for, schedule.recurrence_rule);
     if (nextIso) {
       db.prepare(`
@@ -244,18 +293,34 @@ export async function executeScheduleItem(scheduleId: string, bypassTimeCheck = 
   return { success: false, message: result.error || 'فشلت عملية النشر' };
 }
 
-export async function runDueSchedulesTick(): Promise<void> {
+export async function runDueSchedulesTick(workspaceId?: string): Promise<{ processed: number; published: number; failed: number }> {
   const now = new Date().toISOString();
-  const due = db.prepare(`
-    SELECT ps.id
-    FROM publish_schedule ps
-    JOIN workspaces w ON w.id = ps.workspace_id
-    WHERE ps.status = 'pending' AND ps.scheduled_for <= ? AND w.engine_status = 'running'
-    ORDER BY ps.scheduled_for ASC
-    LIMIT 10
-  `).all(now) as Array<{ id: string }>;
+  const due = (
+    workspaceId
+      ? db.prepare(`
+          SELECT ps.id
+          FROM publish_schedule ps
+          JOIN workspaces w ON w.id = ps.workspace_id
+          WHERE ps.workspace_id = ? AND ps.status = 'pending' AND ps.scheduled_for <= ? AND w.engine_status = 'running'
+          ORDER BY ps.scheduled_for ASC
+          LIMIT 10
+        `).all(workspaceId, now)
+      : db.prepare(`
+          SELECT ps.id
+          FROM publish_schedule ps
+          JOIN workspaces w ON w.id = ps.workspace_id
+          WHERE ps.status = 'pending' AND ps.scheduled_for <= ? AND w.engine_status = 'running'
+          ORDER BY ps.scheduled_for ASC
+          LIMIT 10
+        `).all(now)
+  ) as Array<{ id: string }>;
 
+  let published = 0;
+  let failed = 0;
   for (const row of due) {
-    await executeScheduleItem(row.id, false);
+    const res = await executeScheduleItem(row.id, false);
+    if (res.success) published += 1;
+    else failed += 1;
   }
+  return { processed: due.length, published, failed };
 }
