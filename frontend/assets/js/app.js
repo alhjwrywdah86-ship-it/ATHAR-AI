@@ -37,7 +37,9 @@
     cancelled: 'ملغي'
   };
 
-  let activeTab = 'dashboard';
+  const VALID_TABS = new Set(['dashboard', 'library', 'verifier', 'cards', 'scheduler', 'analytics', 'guide']);
+  const savedTab = sessionStorage.getItem('athar_active_tab');
+  let activeTab = savedTab && VALID_TABS.has(savedTab) ? savedTab : 'dashboard';
   let activeWorkspaceId = window.AtharApi.demoState.workspace.id;
   let workspaces = [window.AtharApi.demoState.workspace];
 
@@ -117,14 +119,193 @@
     return await window.AtharApi.request(path);
   }
 
+  function syncWorkspaceState(updatedWs) {
+    if (!updatedWs || !updatedWs.id) return;
+    const idx = workspaces.findIndex((w) => w.id === updatedWs.id);
+    if (idx >= 0) {
+      workspaces[idx] = Object.assign({}, workspaces[idx], updatedWs);
+    } else {
+      workspaces.push(updatedWs);
+    }
+    if (updatedWs.id === window.AtharApi.demoState.workspace.id) {
+      Object.assign(window.AtharApi.demoState.workspace, updatedWs);
+    }
+    window.AtharApi.saveWorkspaceBackup(updatedWs);
+    if (!window.AtharApi.hasLiveSession()) {
+      window.AtharApi.saveLocalWorkspaces(workspaces);
+    } else {
+      const sess = window.AtharApi.getSession();
+      if (sess) {
+        window.AtharApi.setSession({
+          access_token: sess.token,
+          user: sess.user,
+          workspaces: workspaces,
+          active_workspace_id: activeWorkspaceId
+        });
+      }
+    }
+    populateWorkspaces();
+  }
+
+  function openNewWorkspaceModal() {
+    const existing = document.getElementById('new-workspace-modal');
+    if (existing) existing.remove();
+
+    const backdrop = el('div', 'modal-backdrop');
+    backdrop.id = 'new-workspace-modal';
+    const card = el('div', 'modal-card');
+    card.style.maxWidth = '500px';
+
+    const head = el('div', 'modal-head');
+    head.appendChild(el('h3', '', 'إنشاء مساحة صدقة جارية جديدة'));
+    const closeBtn = el('button', 'btn btn-secondary btn-sm', 'إغلاق');
+    closeBtn.type = 'button';
+    closeBtn.addEventListener('click', () => backdrop.remove());
+    head.appendChild(closeBtn);
+    card.appendChild(head);
+
+    const form = el('form', 'form-stack');
+    form.noValidate = true;
+
+    const nameIn = el('input', 'input');
+    nameIn.placeholder = 'مثال: صدقة جارية عن والدي رحمه الله';
+    nameIn.required = true;
+
+    const decIn = el('input', 'input');
+    decIn.placeholder = 'اسم الفقيد / المهدى إليه (اختياري)';
+
+    const noteIn = el('textarea', 'textarea');
+    noteIn.rows = 2;
+    noteIn.placeholder = 'عبارة الإهداء أو الدعاء...';
+
+    const genBtn = el('button', 'btn btn-secondary btn-sm', 'توليد دعاء تلقائي');
+    genBtn.type = 'button';
+    genBtn.addEventListener('click', () => {
+      const templates = window.AtharApi.generateDedicationTemplates(decIn.value, nameIn.value);
+      noteIn.value = templates[0].text;
+    });
+
+    const emailIn = el('input', 'input ltr');
+    emailIn.type = 'email';
+    emailIn.placeholder = 'email@example.com (اختياري للإشعارات والتواصل)';
+
+    const row = el('div', 'field-grid-2');
+    const tzSel = el('select', 'select ltr');
+    ['Asia/Aden', 'Asia/Riyadh', 'Asia/Dubai', 'Asia/Kuwait', 'Africa/Cairo', 'UTC'].forEach((tz) => {
+      const opt = el('option', '', tz);
+      opt.value = tz;
+      tzSel.appendChild(opt);
+    });
+    tzSel.value = 'Asia/Aden';
+
+    const limIn = el('input', 'input ltr mono');
+    limIn.type = 'number';
+    limIn.min = 1;
+    limIn.max = 50;
+    limIn.value = 6;
+    row.append(tzSel, limIn);
+
+    const saveBtn = el('button', 'btn btn-primary', 'إنشاء وتفعيل المساحة');
+    saveBtn.type = 'submit';
+
+    form.append(
+      el('label', 'field-label', 'اسم المساحة / المنصة'),
+      nameIn,
+      el('label', 'field-label', 'اسم الفقيد / المهدى إليه'),
+      decIn,
+      el('div', 'dua-generator-bar'),
+      noteIn,
+      el('label', 'field-label', 'البريد الإلكتروني للتواصل / الإشعارات'),
+      emailIn,
+      el('label', 'field-label', 'المنطقة الزمنية والحد اليومي للنشر'),
+      row,
+      saveBtn
+    );
+    const duaBar = form.querySelector('.dua-generator-bar');
+    duaBar.append(el('label', 'field-label', 'عبارة الإهداء / الدعاء'), genBtn);
+
+    form.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const wsName = nameIn.value.trim();
+      const decName = decIn.value.trim();
+      const emailVal = emailIn.value.trim().toLowerCase();
+      if (wsName.length < 2) {
+        showToast('يرجى إدخال اسم المساحة (حرفان على الأقل)', true);
+        nameIn.focus();
+        return;
+      }
+      if (!window.AtharApi.isValidEmail(emailVal)) {
+        showToast('صيغة البريد الإلكتروني غير صحيحة', true);
+        emailIn.focus();
+        return;
+      }
+      const noteVal = noteIn.value.trim() || window.AtharApi.generateDedicationTemplates(decName, wsName)[0].text;
+      const limVal = Math.min(50, Math.max(1, Number(limIn.value) || 6));
+      const tzVal = tzSel.value || 'Asia/Aden';
+
+      saveBtn.disabled = true;
+      saveBtn.textContent = 'جاري الإنشاء...';
+      try {
+        let createdWs;
+        if (window.AtharApi.hasLiveSession()) {
+          const res = await window.AtharApi.request('/api/v1/workspaces', {
+            method: 'POST',
+            body: JSON.stringify({
+              name: wsName,
+              deceased_name: decName,
+              dedication_note: noteVal,
+              contact_email: emailVal,
+              timezone: tzVal,
+              daily_post_limit: limVal
+            })
+          });
+          createdWs = res.workspace;
+        } else {
+          createdWs = {
+            id: 'local-ws-' + Date.now(),
+            name: wsName,
+            deceased_name: decName,
+            dedication_note: noteVal,
+            contact_email: emailVal,
+            timezone: tzVal,
+            engine_status: 'running',
+            daily_post_limit: limVal
+          };
+        }
+        activeWorkspaceId = createdWs.id;
+        window.AtharApi.setActiveWorkspaceId(activeWorkspaceId);
+        syncWorkspaceState(createdWs);
+        backdrop.remove();
+        showToast('تم إنشاء مساحة «' + createdWs.name + '» بنجاح');
+        await renderDashboard();
+      } catch (err) {
+        showToast(err.message || 'تعذر إنشاء المساحة الجديدة', true);
+      } finally {
+        saveBtn.disabled = false;
+        saveBtn.textContent = 'إنشاء وتفعيل المساحة';
+      }
+    });
+
+    card.appendChild(form);
+    backdrop.appendChild(card);
+    backdrop.addEventListener('click', (ev) => {
+      if (ev.target === backdrop) backdrop.remove();
+    });
+    document.body.appendChild(backdrop);
+  }
+
   async function renderDashboard() {
     const demo = window.AtharApi.demoState;
     const isLive = window.AtharApi.hasLiveSession();
+    const session = window.AtharApi.getSession();
+    const localBaseWs = workspaces.find((w) => w.id === activeWorkspaceId) || demo.workspace;
+    const localBackup = window.AtharApi.loadWorkspaceBackup(activeWorkspaceId);
+    const localEffectiveWs = Object.assign({}, localBaseWs, localBackup || {});
     let data;
 
     try {
       data = await fetchLiveOrDemo('/api/v1/workspaces/' + activeWorkspaceId + '/dashboard', {
-        workspace: demo.workspace,
+        workspace: localEffectiveWs,
         kpis: {
           total_library: demo.items.length,
           verified_count: demo.items.filter((i) => i.verification_status === 'verified').length,
@@ -132,7 +313,7 @@
           published_count: demo.logs.filter((l) => l.status === 'success').length,
           connected_pages: demo.accounts.length,
           published_today: 1,
-          daily_post_limit: demo.workspace.daily_post_limit
+          daily_post_limit: localEffectiveWs.daily_post_limit || 6
         }
       });
     } catch (err) {
@@ -141,25 +322,89 @@
       return;
     }
 
+    if (data && data.workspace) {
+      syncWorkspaceState(data.workspace);
+    }
+
+    const wsData = Object.assign(
+      {
+        id: activeWorkspaceId,
+        name: 'مساحة الصدقة الجارية',
+        deceased_name: '',
+        dedication_note: '',
+        contact_email: (session && session.user && session.user.email) || '',
+        timezone: 'Asia/Aden',
+        engine_status: 'running',
+        daily_post_limit: 6
+      },
+      data.workspace || {}
+    );
+
     const wrap = el('div', 'form-stack');
+
+    // 1. Hero Workspace Summary & Engine Controls
     const hero = el('section', 'card form-stack');
-    const engineStatus = data.workspace.engine_status || 'running';
+    const engineStatus = wsData.engine_status || 'running';
     const modeNote = isLive ? 'متصل بالخادم السحابي' : 'وضع العرض المحلي';
 
-    hero.appendChild(
-      el(
-        'div',
-        'meta-text',
-        'مساحة الصدقة الجارية · ' +
-          (data.workspace.timezone || 'Asia/Aden') +
-          ' · حالة المحرك: ' +
-          (ENGINE_LABELS[engineStatus] || engineStatus) +
-          ' · ' +
-          modeNote
-      )
+    const heroTopRow = el('div', 'hero-top-row');
+    const heroMeta = el(
+      'div',
+      'meta-text',
+      'مساحة الصدقة الجارية · ' +
+        (wsData.timezone || 'Asia/Aden') +
+        ' · حالة المحرك: ' +
+        (ENGINE_LABELS[engineStatus] || engineStatus) +
+        ' · ' +
+        modeNote
     );
-    hero.appendChild(el('h2', '', data.workspace.name));
-    hero.appendChild(el('p', 'meta-text', data.workspace.dedication_note || ''));
+    const newWsBtn = el('button', 'btn btn-secondary btn-sm', '+ مساحة صدقة جديدة');
+    newWsBtn.type = 'button';
+    newWsBtn.addEventListener('click', openNewWorkspaceModal);
+    heroTopRow.append(heroMeta, newWsBtn);
+    hero.appendChild(heroTopRow);
+
+    const heroTitle = el('h2', '', wsData.name);
+    heroTitle.style.margin = '0';
+    hero.appendChild(heroTitle);
+
+    const heroDeceasedPill = el('div', 'dedication-pill');
+    function updateHeroDeceasedDisplay(deceasedName) {
+      const clean = String(deceasedName || '').trim();
+      if (clean) {
+        heroDeceasedPill.textContent = 'إهداء الصدقة الجارية على روح: ' + clean;
+        heroDeceasedPill.classList.remove('hidden');
+      } else {
+        heroDeceasedPill.textContent = '';
+        heroDeceasedPill.classList.add('hidden');
+      }
+    }
+    updateHeroDeceasedDisplay(wsData.deceased_name);
+    hero.appendChild(heroDeceasedPill);
+
+    const heroNoteEl = el(
+      'p',
+      'meta-text',
+      wsData.dedication_note || 'صدقة جارية — اللهم تقبّل هذا العمل واجعله أثراً طيباً لا ينقطع'
+    );
+    heroNoteEl.style.margin = '0';
+    heroNoteEl.style.fontSize = '0.9rem';
+    heroNoteEl.style.color = 'var(--text-main)';
+    hero.appendChild(heroNoteEl);
+
+    const heroContactStrip = el('div', 'workspace-meta-strip');
+    function renderHeroContactStrip(emailVal, tzVal, limitVal) {
+      heroContactStrip.replaceChildren();
+      const emailChip = el('span', 'workspace-email-chip');
+      emailChip.appendChild(el('span', '', 'البريد المرتبط:'));
+      const emailText = el('strong', 'ltr mono', emailVal ? emailVal : 'غير محدد (يمكن إضافته أدناه)');
+      emailChip.appendChild(emailText);
+      heroContactStrip.appendChild(emailChip);
+      heroContactStrip.appendChild(el('span', '', 'المنطقة الزمنية: ' + (tzVal || 'Asia/Aden')));
+      heroContactStrip.appendChild(el('span', '', 'الحد اليومي: ' + (limitVal || 6) + ' منشورات'));
+    }
+    renderHeroContactStrip(wsData.contact_email, wsData.timezone, wsData.daily_post_limit);
+    hero.appendChild(heroContactStrip);
 
     const controls = el('div', 'btn-row');
     const engineButtons = [];
@@ -175,6 +420,7 @@
         act === 'start' ? 'btn btn-primary btn-sm' : 'btn btn-secondary btn-sm',
         labels[act]
       );
+      btn.type = 'button';
       engineButtons.push(btn);
 
       btn.addEventListener('click', async () => {
@@ -186,7 +432,7 @@
               { method: 'POST' }
             );
             showToast(res.message || 'تم تنفيذ أمر المحرك على الخادم السحابي');
-            await renderActiveTab();
+            await renderDashboard();
           } catch (err) {
             showToast(err.message || 'فشل إرسال الأمر إلى الخادم', true);
             syncAuthUI();
@@ -194,84 +440,31 @@
             engineButtons.forEach((b) => (b.disabled = false));
           }
         } else {
-          demo.workspace.engine_status =
+          const nextStatus =
             act === 'start'
               ? 'running'
               : act === 'pause'
                 ? 'paused'
                 : act === 'stop'
                   ? 'stopped'
-                  : demo.workspace.engine_status;
+                  : wsData.engine_status;
+          syncWorkspaceState(Object.assign({}, wsData, { engine_status: nextStatus }));
           showToast('تم تحديث حالة المحرك في وضع العرض المحلي');
-          renderActiveTab();
+          renderDashboard();
         }
       });
       controls.appendChild(btn);
     });
     hero.appendChild(controls);
-
-    // Quick workspace engine settings: daily_post_limit & timezone (Asia/Aden)
-    const wsSettingsRow = el('div', 'engine-inline-grid');
-    wsSettingsRow.style.paddingTop = '8px';
-    wsSettingsRow.style.borderTop = '1px solid rgba(20, 83, 45, 0.1)';
-
-    const limitField = el('div', 'engine-field');
-    limitField.appendChild(el('label', 'field-label', 'الحد اليومي للنشر'));
-    const limitInput = el('input', 'input ltr mono');
-    limitInput.type = 'number';
-    limitInput.min = 1;
-    limitInput.max = 50;
-    limitInput.value = data.workspace.daily_post_limit || 6;
-    limitField.appendChild(limitInput);
-
-    const tzField = el('div', 'engine-field');
-    tzField.appendChild(el('label', 'field-label', 'المنطقة الزمنية'));
-    const tzSelect = el('select', 'select ltr');
-    ['Asia/Aden', 'Asia/Riyadh', 'Asia/Dubai', 'Africa/Cairo', 'UTC'].forEach((tz) => {
-      const opt = el('option', '', tz);
-      opt.value = tz;
-      tzSelect.appendChild(opt);
-    });
-    tzSelect.value = data.workspace.timezone || 'Asia/Aden';
-    tzField.appendChild(tzSelect);
-
-    const saveWsBtn = el('button', 'btn btn-secondary btn-sm', 'حفظ الإعدادات');
-    saveWsBtn.type = 'button';
-    saveWsBtn.addEventListener('click', async () => {
-      const nextLimit = Math.min(50, Math.max(1, Number(limitInput.value) || 6));
-      const nextTz = tzSelect.value || 'Asia/Aden';
-      if (window.AtharApi.hasLiveSession()) {
-        saveWsBtn.disabled = true;
-        try {
-          await window.AtharApi.request('/api/v1/workspaces/' + activeWorkspaceId, {
-            method: 'PATCH',
-            body: JSON.stringify({ daily_post_limit: nextLimit, timezone: nextTz })
-          });
-          showToast('تم حفظ الحد اليومي والمنطقة الزمنية بنجاح');
-          await renderDashboard();
-        } catch (err) {
-          showToast(err.message || 'تعذر حفظ الإعدادات', true);
-        } finally {
-          saveWsBtn.disabled = false;
-        }
-      } else {
-        demo.workspace.daily_post_limit = nextLimit;
-        demo.workspace.timezone = nextTz;
-        showToast('تم تحديث الإعدادات في وضع العرض المحلي');
-        renderDashboard();
-      }
-    });
-
-    wsSettingsRow.append(limitField, tzField, saveWsBtn);
-    hero.appendChild(wsSettingsRow);
     wrap.appendChild(hero);
 
+    // 2. KPI Strip
     const kpiGrid = el('section', 'kpi-grid');
     [
       ['إجمالي المكتبة', data.kpis.total_library],
       ['المنشورات المجدولة', data.kpis.scheduled_count],
       ['المنشورات المنشورة', data.kpis.published_count],
-      ['النشر اليوم / الحد', (data.kpis.published_today ?? 0) + ' / ' + (data.workspace.daily_post_limit || 6)]
+      ['النشر اليوم / الحد', (data.kpis.published_today ?? 0) + ' / ' + (wsData.daily_post_limit || 6)]
     ].forEach(([label, val]) => {
       const box = el('div', 'card');
       box.appendChild(el('div', 'meta-text', label));
@@ -279,6 +472,284 @@
       kpiGrid.appendChild(box);
     });
     wrap.appendChild(kpiGrid);
+
+    // 3. White-Label Workspace & Dedication Customization Form
+    const settingsCard = el('section', 'card form-stack');
+    settingsCard.appendChild(el('h3', '', 'تخصيص بيانات مساحة الصدقة الجارية والفقيد (إعدادات العميل)'));
+    settingsCard.appendChild(
+      el(
+        'p',
+        'meta-text',
+        'عدّل اسم المساحة واسم الفقيد وعبارة الإهداء والبريد الإلكتروني والمنطقة الزمنية بحرية دون لمس الكود.'
+      )
+    );
+
+    const settingsForm = el('form', 'form-stack');
+    settingsForm.id = 'workspace-settings-form';
+    settingsForm.noValidate = true;
+
+    const rowA = el('div', 'field-grid-2');
+
+    const nameField = el('div', 'form-stack');
+    nameField.style.gap = '6px';
+    nameField.appendChild(el('label', 'field-label', 'اسم المساحة / المنصة'));
+    const wsNameInput = el('input', 'input');
+    wsNameInput.id = 'ws-name-input';
+    wsNameInput.type = 'text';
+    wsNameInput.placeholder = 'مثال: أثر طيب | صدقة جارية';
+    wsNameInput.value = wsData.name || '';
+    nameField.appendChild(wsNameInput);
+
+    const deceasedField = el('div', 'form-stack');
+    deceasedField.style.gap = '6px';
+    deceasedField.appendChild(el('label', 'field-label', 'اسم الفقيد / المهدى إليه'));
+    const wsDeceasedInput = el('input', 'input');
+    wsDeceasedInput.id = 'ws-deceased-input';
+    wsDeceasedInput.type = 'text';
+    wsDeceasedInput.placeholder = 'مثال: المرحوم بإذن الله ... (اختياري)';
+    wsDeceasedInput.value = wsData.deceased_name || '';
+    deceasedField.appendChild(wsDeceasedInput);
+
+    rowA.append(nameField, deceasedField);
+
+    // Dedication Note + Preset Dua Generator
+    const dedicationField = el('div', 'form-stack');
+    dedicationField.style.gap = '6px';
+    const duaBar = el('div', 'dua-generator-bar');
+    duaBar.appendChild(el('label', 'field-label', 'عبارة الإهداء / الدعاء'));
+
+    const duaTools = el('div', 'btn-row');
+    const duaTemplateSelect = el('select', 'select');
+    duaTemplateSelect.style.width = 'auto';
+    [
+      ['0', 'دعاء شامل للفقيد / الصدقة'],
+      ['1', 'دعاء قصير مؤثر'],
+      ['2', 'دعاء للوالدين والعائلة'],
+      ['3', 'صيغة مخصصة للبطاقات']
+    ].forEach(([idx, lbl]) => {
+      const opt = el('option', '', lbl);
+      opt.value = idx;
+      duaTemplateSelect.appendChild(opt);
+    });
+    const generateDuaBtn = el('button', 'btn btn-secondary btn-sm', 'توليد صيغة دعاء جاهزة');
+    generateDuaBtn.type = 'button';
+    duaTools.append(duaTemplateSelect, generateDuaBtn);
+    duaBar.appendChild(duaTools);
+
+    const wsDedicationInput = el('textarea', 'textarea');
+    wsDedicationInput.id = 'ws-dedication-input';
+    wsDedicationInput.rows = 3;
+    wsDedicationInput.placeholder = 'اكتب عبارة الإهداء والدعاء التي تظهر في الواجهة...';
+    wsDedicationInput.value = wsData.dedication_note || '';
+
+    generateDuaBtn.addEventListener('click', () => {
+      const templates = window.AtharApi.generateDedicationTemplates(wsDeceasedInput.value, wsNameInput.value);
+      const picked = templates[Number(duaTemplateSelect.value) || 0] || templates[0];
+      wsDedicationInput.value = picked.text;
+      showToast('تم توليد صيغة الدعاء الجاهزة — يمكنك تعديلها أو حفظها مباشرة');
+    });
+
+    dedicationField.append(duaBar, wsDedicationInput);
+
+    // Email + Timezone + Daily Post Limit
+    const rowB = el('div', 'field-grid-2');
+
+    const emailField = el('div', 'form-stack');
+    emailField.style.gap = '6px';
+    emailField.appendChild(el('label', 'field-label', 'البريد الإلكتروني للحساب / الإشعارات والتواصل'));
+    const wsEmailInput = el('input', 'input ltr');
+    wsEmailInput.id = 'ws-email-input';
+    wsEmailInput.type = 'email';
+    wsEmailInput.placeholder = 'name@example.com';
+    wsEmailInput.value = wsData.contact_email || '';
+    emailField.appendChild(wsEmailInput);
+
+    const syncEmailLabel = el('label', 'checkbox-row' + (isLive ? '' : ' hidden'));
+    const syncEmailCheck = document.createElement('input');
+    syncEmailCheck.type = 'checkbox';
+    syncEmailCheck.checked = false;
+    syncEmailLabel.append(syncEmailCheck, el('span', '', 'تحديث بريد تسجيل الدخول للحساب أيضاً'));
+    emailField.appendChild(syncEmailLabel);
+
+    const tzLimitGrid = el('div', 'field-grid-2');
+
+    const tzField = el('div', 'form-stack');
+    tzField.style.gap = '6px';
+    tzField.appendChild(el('label', 'field-label', 'المنطقة الزمنية'));
+    const tzSelect = el('select', 'select ltr');
+    tzSelect.id = 'ws-timezone-select';
+    ['Asia/Aden', 'Asia/Riyadh', 'Asia/Dubai', 'Asia/Kuwait', 'Africa/Cairo', 'UTC'].forEach((tz) => {
+      const opt = el('option', '', tz);
+      opt.value = tz;
+      tzSelect.appendChild(opt);
+    });
+    tzSelect.value = wsData.timezone || 'Asia/Aden';
+    tzField.appendChild(tzSelect);
+
+    const limitField = el('div', 'form-stack');
+    limitField.style.gap = '6px';
+    limitField.appendChild(el('label', 'field-label', 'الحد اليومي للنشر'));
+    const limitInput = el('input', 'input ltr mono');
+    limitInput.id = 'ws-limit-input';
+    limitInput.type = 'number';
+    limitInput.min = 1;
+    limitInput.max = 50;
+    limitInput.value = wsData.daily_post_limit || 6;
+    limitField.appendChild(limitInput);
+
+    tzLimitGrid.append(tzField, limitField);
+    rowB.append(emailField, tzLimitGrid);
+
+    const settingsStatusBox = el('div', 'connect-status-box hidden');
+    settingsStatusBox.id = 'ws-settings-status';
+
+    function setSettingsStatus(msg, isError) {
+      if (!msg) {
+        settingsStatusBox.textContent = '';
+        settingsStatusBox.className = 'connect-status-box hidden';
+        return;
+      }
+      settingsStatusBox.textContent = msg;
+      settingsStatusBox.className = 'connect-status-box ' + (isError ? 'is-error' : 'is-success');
+    }
+
+    const saveWsBtn = el('button', 'btn btn-primary btn-connect-submit', 'حفظ بيانات المساحة والإعدادات');
+    saveWsBtn.id = 'ws-settings-submit-btn';
+    saveWsBtn.type = 'submit';
+
+    settingsForm.append(rowA, dedicationField, rowB, settingsStatusBox, saveWsBtn);
+
+    settingsForm.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+
+      const nextName = wsNameInput.value.trim();
+      const nextDeceased = wsDeceasedInput.value.trim();
+      const nextDedication = wsDedicationInput.value.trim();
+      const nextEmail = wsEmailInput.value.trim().toLowerCase();
+      const nextTz = tzSelect.value || 'Asia/Aden';
+      const nextLimit = Math.min(50, Math.max(1, Number(limitInput.value) || 6));
+
+      if (nextName.length < 2) {
+        const msg = 'يرجى إدخال اسم المساحة / المنصة (حرفان على الأقل)';
+        setSettingsStatus(msg, true);
+        showToast(msg, true);
+        wsNameInput.focus();
+        return;
+      }
+
+      if (!window.AtharApi.isValidEmail(nextEmail)) {
+        const msg = 'يرجى إدخال بريد إلكتروني صحيح الصيغة (مثال: name@example.com)';
+        setSettingsStatus(msg, true);
+        showToast(msg, true);
+        wsEmailInput.focus();
+        return;
+      }
+
+      setSettingsStatus('', false);
+      saveWsBtn.disabled = true;
+      saveWsBtn.textContent = 'جاري حفظ التعديلات...';
+
+      try {
+        let updatedWs = Object.assign({}, wsData, {
+          name: nextName,
+          deceased_name: nextDeceased,
+          dedication_note: nextDedication,
+          contact_email: nextEmail,
+          timezone: nextTz,
+          daily_post_limit: nextLimit
+        });
+
+        if (window.AtharApi.hasLiveSession()) {
+          const payload = {
+            name: nextName,
+            deceased_name: nextDeceased,
+            dedication_note: nextDedication,
+            contact_email: nextEmail,
+            update_account_email: Boolean(syncEmailCheck.checked),
+            timezone: nextTz,
+            daily_post_limit: nextLimit
+          };
+
+          let res;
+          try {
+            res = await window.AtharApi.request(
+              '/api/v1/workspaces/' + activeWorkspaceId + '/settings',
+              {
+                method: 'PATCH',
+                body: JSON.stringify(payload)
+              }
+            );
+          } catch (primaryErr) {
+            if (/404|405|Not Found|Method Not Allowed/i.test(primaryErr.message || '')) {
+              res = await window.AtharApi.request('/api/v1/workspaces/' + activeWorkspaceId, {
+                method: 'PATCH',
+                body: JSON.stringify(payload)
+              });
+            } else {
+              throw primaryErr;
+            }
+          }
+
+          if (res && res.workspace) {
+            updatedWs = Object.assign({}, updatedWs, res.workspace);
+          }
+          if (res && res.access_token) {
+            window.AtharApi.setToken(res.access_token);
+          }
+          if (res && res.user) {
+            const currentSess = window.AtharApi.getSession();
+            if (currentSess) {
+              window.AtharApi.setSession({
+                access_token: (res && res.access_token) || currentSess.token,
+                user: res.user,
+                workspaces: workspaces,
+                active_workspace_id: activeWorkspaceId
+              });
+              syncAuthUI();
+            }
+          }
+        }
+
+        syncWorkspaceState(updatedWs);
+
+        // Immediately reflect saved values in the hero card, top workspace selector, and KPI strip
+        heroTitle.textContent = updatedWs.name;
+        updateHeroDeceasedDisplay(updatedWs.deceased_name);
+        heroNoteEl.textContent =
+          updatedWs.dedication_note || 'صدقة جارية — اللهم تقبّل هذا العمل واجعله أثراً طيباً لا ينقطع';
+        renderHeroContactStrip(updatedWs.contact_email, updatedWs.timezone, updatedWs.daily_post_limit);
+        heroMeta.textContent =
+          'مساحة الصدقة الجارية · ' +
+          (updatedWs.timezone || 'Asia/Aden') +
+          ' · حالة المحرك: ' +
+          (ENGINE_LABELS[updatedWs.engine_status || 'running'] || updatedWs.engine_status) +
+          ' · ' +
+          modeNote;
+
+        const kpiDailyVal = kpiGrid.querySelectorAll('.kpi-value')[3];
+        if (kpiDailyVal) {
+          kpiDailyVal.textContent = (data.kpis.published_today ?? 0) + ' / ' + (updatedWs.daily_post_limit || 6);
+        }
+
+        const okMsg = window.AtharApi.hasLiveSession()
+          ? 'تم حفظ بيانات المساحة والفقيد في قاعدة البيانات السحابية بنجاح'
+          : 'تم حفظ بيانات المساحة محلياً بنجاح';
+        setSettingsStatus(okMsg, false);
+        showToast(okMsg);
+      } catch (err) {
+        const errMsg = (err && err.message) || 'تعذر حفظ بيانات المساحة';
+        setSettingsStatus(errMsg, true);
+        showToast(errMsg, true);
+      } finally {
+        saveWsBtn.disabled = false;
+        saveWsBtn.textContent = 'حفظ بيانات المساحة والإعدادات';
+      }
+    });
+
+    settingsCard.appendChild(settingsForm);
+    wrap.appendChild(settingsCard);
+
     viewport.replaceChildren(wrap);
   }
 
@@ -479,7 +950,10 @@
 
     const activeWs = workspaces.find((w) => w.id === activeWorkspaceId);
     const footerInput = el('input', 'input');
-    footerInput.value = 'صدقة جارية — ' + (activeWs ? activeWs.name : 'أثر طيب | لا ينقطع');
+    footerInput.value =
+      activeWs && activeWs.deceased_name
+        ? 'صدقة جارية على روح ' + activeWs.deceased_name + ' — ' + activeWs.name
+        : 'صدقة جارية — ' + (activeWs ? activeWs.name : 'أثر طيب | لا ينقطع');
 
     const dlBtn = el('button', 'btn btn-primary', 'تنزيل PNG');
     ctrl.append(selectItem, selectTemplate, footerInput, dlBtn);
@@ -525,46 +999,58 @@
   async function renderScheduler() {
     const demo = window.AtharApi.demoState;
     const isLive = window.AtharApi.hasLiveSession();
-    let accRes;
-    let schedRes;
-    let contentRes;
-    let dashRes;
+    let accRes = { accounts: [] };
+    let schedRes = { schedules: [] };
+    let contentRes = { items: [] };
+    let dashRes = { workspace: demo.workspace };
 
-    try {
-      if (isLive) {
-        [accRes, schedRes, contentRes, dashRes] = await Promise.all([
-          window.AtharApi.request('/api/v1/workspaces/' + activeWorkspaceId + '/social-accounts'),
-          window.AtharApi.request('/api/v1/workspaces/' + activeWorkspaceId + '/schedules'),
-          window.AtharApi.request('/api/v1/workspaces/' + activeWorkspaceId + '/content'),
-          window.AtharApi.request('/api/v1/workspaces/' + activeWorkspaceId + '/dashboard')
-        ]);
+    if (isLive) {
+      const settled = await Promise.allSettled([
+        window.AtharApi.request('/api/v1/workspaces/' + activeWorkspaceId + '/social-accounts'),
+        window.AtharApi.request('/api/v1/workspaces/' + activeWorkspaceId + '/schedules'),
+        window.AtharApi.request('/api/v1/workspaces/' + activeWorkspaceId + '/content'),
+        window.AtharApi.request('/api/v1/workspaces/' + activeWorkspaceId + '/dashboard')
+      ]);
+
+      if (settled[0].status === 'fulfilled') {
+        accRes = settled[0].value || { accounts: [] };
         window.AtharApi.saveAccountsBackup(activeWorkspaceId, accRes.accounts || []);
-        window.AtharApi.saveSchedulesBackup(activeWorkspaceId, schedRes.schedules || []);
       } else {
         const backupAccounts = window.AtharApi.loadAccountsBackup(activeWorkspaceId);
-        const backupSchedules = window.AtharApi.loadSchedulesBackup(activeWorkspaceId);
-        accRes = { accounts: backupAccounts && backupAccounts.length > 0 ? backupAccounts : demo.accounts };
-        schedRes = { schedules: backupSchedules && backupSchedules.length > 0 ? backupSchedules : demo.schedules };
-        contentRes = { items: demo.items };
-        dashRes = { workspace: demo.workspace };
+        if (backupAccounts) {
+          accRes = { accounts: backupAccounts };
+        } else {
+          showToast((settled[0].reason && settled[0].reason.message) || 'تعذر تحميل الصفحات المرتبطة من الخادم', true);
+          syncAuthUI();
+        }
       }
-    } catch (err) {
+
+      if (settled[1].status === 'fulfilled') {
+        schedRes = settled[1].value || { schedules: [] };
+        window.AtharApi.saveSchedulesBackup(activeWorkspaceId, schedRes.schedules || []);
+      } else {
+        schedRes = { schedules: window.AtharApi.loadSchedulesBackup(activeWorkspaceId) || demo.schedules };
+      }
+
+      if (settled[2].status === 'fulfilled') {
+        contentRes = settled[2].value || { items: [] };
+      } else {
+        contentRes = { items: demo.items };
+      }
+
+      if (settled[3].status === 'fulfilled') {
+        dashRes = settled[3].value || { workspace: demo.workspace };
+      }
+    } else {
       const backupAccounts = window.AtharApi.loadAccountsBackup(activeWorkspaceId);
       const backupSchedules = window.AtharApi.loadSchedulesBackup(activeWorkspaceId);
-      if (backupAccounts) {
-        accRes = { accounts: backupAccounts };
-        schedRes = { schedules: backupSchedules || demo.schedules };
-        contentRes = { items: demo.items };
-        dashRes = { workspace: demo.workspace };
-        showToast('تعذر الاتصال بالخادم، تم عرض النسخة الاحتياطية المحلية: ' + (err.message || ''), true);
-      } else {
-        showToast(err.message || 'تعذر تحميل بيانات الصفحات والجدولة', true);
-        syncAuthUI();
-        return;
-      }
+      accRes = { accounts: backupAccounts && backupAccounts.length > 0 ? backupAccounts : demo.accounts };
+      schedRes = { schedules: backupSchedules && backupSchedules.length > 0 ? backupSchedules : demo.schedules };
+      contentRes = { items: demo.items };
+      dashRes = { workspace: demo.workspace };
     }
 
-    const accounts = window.AtharApi.sanitizeAccountRecords(accRes.accounts || [], activeWorkspaceId);
+    let accounts = window.AtharApi.sanitizeAccountRecords(accRes.accounts || [], activeWorkspaceId);
     const rawSchedules = schedRes.schedules || [];
     const allItems = contentRes.items || [];
     const verifiedItems = allItems.filter((i) => i.verification_status === 'verified');
@@ -757,18 +1243,11 @@
       '',
       schedulerEditPageId
         ? 'تعديل بيانات الصفحة والرمز'
-        : 'ربط وحفظ صفحة فيسبوك (Meta Graph API v21.0)'
+        : 'ربط وحفظ صفحة فيسبوك (Meta)'
     );
-    formHead.appendChild(formTitle);
-    if (schedulerEditPageId) {
-      const cancelEditBtn = el('button', 'btn btn-secondary btn-sm', 'إلغاء التعديل');
-      cancelEditBtn.type = 'button';
-      cancelEditBtn.addEventListener('click', () => {
-        schedulerEditPageId = null;
-        renderScheduler();
-      });
-      formHead.appendChild(cancelEditBtn);
-    }
+    const cancelEditBtn = el('button', 'btn btn-secondary btn-sm' + (schedulerEditPageId ? '' : ' hidden'), 'إلغاء التعديل');
+    cancelEditBtn.type = 'button';
+    formHead.append(formTitle, cancelEditBtn);
     formCard.appendChild(formHead);
     formCard.appendChild(
       el(
@@ -779,6 +1258,9 @@
     );
 
     const connectForm = el('form', 'form-stack');
+    connectForm.id = 'connect-page-form';
+    connectForm.noValidate = true;
+
     const row1 = el('div', 'field-grid-2');
 
     const platWrap = el('div', 'form-stack');
@@ -800,12 +1282,15 @@
     pidWrap.style.gap = '6px';
     pidWrap.appendChild(el('label', 'field-label', 'معرّف الصفحة الرقمي (Page ID)'));
     const pageIdInput = el('input', 'input ltr mono');
+    pageIdInput.id = 'connect-page-id-input';
     pageIdInput.type = 'text';
-    pageIdInput.required = true;
+    pageIdInput.inputMode = 'numeric';
+    pageIdInput.autocomplete = 'off';
+    pageIdInput.spellcheck = false;
+    pageIdInput.setAttribute('autocapitalize', 'off');
+    pageIdInput.setAttribute('autocorrect', 'off');
     pageIdInput.placeholder = window.AtharApi.REAL_PILOT_PAGE_ID;
-    if (!schedulerEditPageId) {
-      pageIdInput.value = window.AtharApi.REAL_PILOT_PAGE_ID;
-    }
+    pageIdInput.value = window.AtharApi.REAL_PILOT_PAGE_ID;
     pidWrap.appendChild(pageIdInput);
 
     row1.append(platWrap, pidWrap);
@@ -814,11 +1299,11 @@
     nameWrap.style.gap = '6px';
     nameWrap.appendChild(el('label', 'field-label', 'اسم الصفحة (اختياري — الافتراضي: أثر طيب - لا ينقطع)'));
     const pageNameInput = el('input', 'input');
+    pageNameInput.id = 'connect-page-name-input';
     pageNameInput.type = 'text';
+    pageNameInput.autocomplete = 'off';
     pageNameInput.placeholder = window.AtharApi.REAL_PILOT_PAGE_NAME;
-    if (!schedulerEditPageId) {
-      pageNameInput.value = window.AtharApi.REAL_PILOT_PAGE_NAME;
-    }
+    pageNameInput.value = window.AtharApi.REAL_PILOT_PAGE_NAME;
     nameWrap.appendChild(pageNameInput);
 
     const tokenWrap = el('div', 'form-stack');
@@ -826,9 +1311,12 @@
     tokenWrap.appendChild(el('label', 'field-label', 'رمز الوصول الممدد (Extended Page Access Token)'));
     const tokenGroup = el('div', 'input-group');
     const tokenInput = el('input', 'input ltr mono');
+    tokenInput.id = 'connect-page-token-input';
     tokenInput.type = 'password';
-    tokenInput.required = true;
-    tokenInput.minLength = 8;
+    tokenInput.autocomplete = 'off';
+    tokenInput.spellcheck = false;
+    tokenInput.setAttribute('autocapitalize', 'off');
+    tokenInput.setAttribute('autocorrect', 'off');
     tokenInput.placeholder = 'EAA... (رمز الوصول الممدد لصفحة فيسبوك)';
 
     const toggleTokenBtn = el('button', 'btn btn-secondary btn-sm', 'إظهار');
@@ -841,105 +1329,59 @@
     tokenGroup.append(tokenInput, toggleTokenBtn);
     tokenWrap.appendChild(tokenGroup);
 
-    const savePageBtn = el('button', 'btn btn-primary', 'ربط وحفظ الصفحة');
+    const connectStatusBox = el('div', 'connect-status-box hidden');
+    connectStatusBox.id = 'connect-form-status';
+
+    const savePageBtn = el('button', 'btn btn-primary btn-connect-submit', 'ربط وحفظ الصفحة');
+    savePageBtn.id = 'connect-page-submit-btn';
     savePageBtn.type = 'submit';
 
-    connectForm.append(row1, nameWrap, tokenWrap, savePageBtn);
+    connectForm.append(row1, nameWrap, tokenWrap, connectStatusBox, savePageBtn);
+
+    function setConnectFormStatus(msg, isError) {
+      if (!msg) {
+        connectStatusBox.textContent = '';
+        connectStatusBox.className = 'connect-status-box hidden';
+        return;
+      }
+      connectStatusBox.textContent = msg;
+      connectStatusBox.className = 'connect-status-box ' + (isError ? 'is-error' : 'is-success');
+    }
+
+    function applyAccountToEditForm(acc) {
+      schedulerEditPageId = acc ? (acc.id || acc.page_id) : null;
+      if (acc) {
+        formTitle.textContent = 'تعديل بيانات الصفحة والرمز';
+        cancelEditBtn.classList.remove('hidden');
+        platformSelect.value = acc.platform || 'facebook';
+        pageIdInput.value = acc.page_id || window.AtharApi.REAL_PILOT_PAGE_ID;
+        pageNameInput.value = acc.page_name || window.AtharApi.REAL_PILOT_PAGE_NAME;
+        tokenInput.value = '';
+        setConnectFormStatus('', false);
+      } else {
+        formTitle.textContent = 'ربط وحفظ صفحة فيسبوك (Meta)';
+        cancelEditBtn.classList.add('hidden');
+        pageIdInput.value = window.AtharApi.REAL_PILOT_PAGE_ID;
+        pageNameInput.value = window.AtharApi.REAL_PILOT_PAGE_NAME;
+        tokenInput.value = '';
+      }
+      savePageBtn.disabled = false;
+      savePageBtn.textContent = 'ربط وحفظ الصفحة';
+      savePageBtn.classList.remove('hidden');
+      savePageBtn.style.display = '';
+    }
+
+    cancelEditBtn.addEventListener('click', () => {
+      applyAccountToEditForm(null);
+      setConnectFormStatus('', false);
+    });
 
     if (schedulerEditPageId) {
       const targetAcc = accounts.find((a) => a.id === schedulerEditPageId || a.page_id === schedulerEditPageId);
       if (targetAcc) {
-        platformSelect.value = targetAcc.platform || 'facebook';
-        pageIdInput.value = targetAcc.page_id || window.AtharApi.REAL_PILOT_PAGE_ID;
-        pageNameInput.value = targetAcc.page_name || window.AtharApi.REAL_PILOT_PAGE_NAME;
+        applyAccountToEditForm(targetAcc);
       }
     }
-
-    connectForm.addEventListener('submit', async (e) => {
-      e.preventDefault();
-      const cleanPageId = pageIdInput.value.trim();
-      const cleanPageName = pageNameInput.value.trim() || window.AtharApi.REAL_PILOT_PAGE_NAME;
-      const cleanToken = tokenInput.value.trim();
-      const cleanPlatform = platformSelect.value || 'facebook';
-
-      if (!cleanPageId || cleanToken.length < 8) {
-        showToast('يرجى إدخال معرّف الصفحة الرقمي ورمز الوصول الممدد', true);
-        return;
-      }
-
-      savePageBtn.disabled = true;
-      try {
-        if (window.AtharApi.hasLiveSession()) {
-          const res = await window.AtharApi.request(
-            '/api/v1/workspaces/' + activeWorkspaceId + '/social-accounts',
-            {
-              method: 'POST',
-              body: JSON.stringify({
-                platform: cleanPlatform,
-                page_id: cleanPageId,
-                page_name: cleanPageName,
-                access_token: cleanToken
-              })
-            }
-          );
-          const savedAcc = res.account || {};
-          memoryDraftTokens[cleanPageId] = cleanToken;
-          const updatedList = accounts.filter(
-            (a) => !(a.page_id === cleanPageId && a.platform === cleanPlatform)
-          );
-          updatedList.unshift({
-            id: savedAcc.id || cleanPageId,
-            workspace_id: activeWorkspaceId,
-            platform: cleanPlatform,
-            page_id: cleanPageId,
-            page_name: savedAcc.page_name || cleanPageName,
-            token_hint: savedAcc.token_hint || window.AtharApi.maskTokenHint(cleanToken),
-            is_simulation: window.AtharApi.isSimulationToken(cleanToken),
-            connection_status: 'connected'
-          });
-          window.AtharApi.saveAccountsBackup(activeWorkspaceId, updatedList);
-          showToast(
-            'تم حفظ الرمز بنجاح (' +
-              (savedAcc.token_hint || window.AtharApi.maskTokenHint(cleanToken)) +
-              ') وربط الصفحة بالخادم السحابي'
-          );
-        } else {
-          const hint = window.AtharApi.maskTokenHint(cleanToken);
-          const isSim = window.AtharApi.isSimulationToken(cleanToken);
-          memoryDraftTokens[cleanPageId] = cleanToken;
-          const existingIdx = demo.accounts.findIndex(
-            (a) => a.page_id === cleanPageId && a.platform === cleanPlatform
-          );
-          const newAcc = {
-            id: existingIdx >= 0 ? demo.accounts[existingIdx].id : 'acc-' + Date.now(),
-            workspace_id: activeWorkspaceId,
-            platform: cleanPlatform,
-            page_id: cleanPageId,
-            page_name: cleanPageName,
-            token_hint: hint,
-            is_simulation: isSim,
-            connection_status: 'connected'
-          };
-          if (existingIdx >= 0) {
-            demo.accounts[existingIdx] = newAcc;
-          } else {
-            demo.accounts.unshift(newAcc);
-          }
-          window.AtharApi.saveAccountsBackup(activeWorkspaceId, demo.accounts);
-          showToast('تم حفظ الرمز بنجاح في التخزين المحلي الاحتياطي (' + hint + ')');
-        }
-
-        schedulerEditPageId = null;
-        tokenInput.value = '';
-        await renderScheduler();
-      } catch (err) {
-        showToast(err.message || 'تعذر ربط وحفظ الصفحة', true);
-      } finally {
-        savePageBtn.disabled = false;
-      }
-    });
-
-    formCard.appendChild(connectForm);
 
     // --- 1B. Direct Live Test Post Panel ---
     const testCard = el('section', 'card form-stack');
@@ -956,29 +1398,7 @@
     testTargetWrap.style.gap = '6px';
     testTargetWrap.appendChild(el('label', 'field-label', 'الصفحة المستهدفة للاختبار'));
     const testAccountSelect = el('select', 'select');
-    if (accounts.length === 0) {
-      const opt = el('option', '', 'استخدام البيانات المدخلة في النموذج المجاور');
-      opt.value = '__draft__';
-      testAccountSelect.appendChild(opt);
-    } else {
-      accounts.forEach((acc) => {
-        const modeText = window.AtharApi.isSimulationAccount(acc)
-          ? 'محاكاة'
-          : acc.connection_status === 'connected'
-            ? 'حقيقي متصل'
-            : 'بانتظار الرمز';
-        const opt = el(
-          'option',
-          '',
-          (acc.page_name || window.AtharApi.REAL_PILOT_PAGE_NAME) + ' (' + acc.page_id + ' · ' + modeText + ')'
-        );
-        opt.value = acc.id;
-        testAccountSelect.appendChild(opt);
-      });
-      const draftOpt = el('option', '', 'استخدام المعرّف والرمز المدخلين في النموذج');
-      draftOpt.value = '__draft__';
-      testAccountSelect.appendChild(draftOpt);
-    }
+    testAccountSelect.id = 'test-account-select';
     testTargetWrap.appendChild(testAccountSelect);
 
     const testMsgWrap = el('div', 'form-stack');
@@ -992,10 +1412,45 @@
     const runTestPostBtn = el('button', 'btn btn-amber', 'اختبار منشور تجريبي مباشر');
     runTestPostBtn.type = 'button';
 
+    const testResultContainer = el('div', 'form-stack');
+    testResultContainer.id = 'test-post-result-container';
+
+    function renderTestResultBox() {
+      testResultContainer.replaceChildren();
+      if (!schedulerTestResult) return;
+      const box = el(
+        'div',
+        'response-box ' + (schedulerTestResult.ok ? 'is-success' : 'is-error')
+      );
+      const modeDesc =
+        schedulerTestResult.mode === 'simulation'
+          ? 'وضع المحاكاة'
+          : schedulerTestResult.mode === 'live_meta'
+            ? 'نشر فعلي عبر Meta Graph API'
+            : 'معاينة محلية';
+      box.appendChild(
+        el(
+          'strong',
+          '',
+          'حالة الطلب: ' +
+            (schedulerTestResult.ok ? 'نجاح' : 'خطأ') +
+            ' (رمز الاستجابة: ' +
+            (schedulerTestResult.status_code || (schedulerTestResult.ok ? 200 : 400)) +
+            ') · ' +
+            modeDesc
+        )
+      );
+      box.appendChild(el('div', '', 'رسالة الخادم: ' + schedulerTestResult.message));
+      if (schedulerTestResult.post_id) {
+        box.appendChild(el('div', 'mono', 'معرّف المنشور (post_id): ' + schedulerTestResult.post_id));
+      }
+      testResultContainer.appendChild(box);
+    }
+
     async function executeDirectTestPost(targetAccountId) {
       const cleanMsg = testMessageInput.value.trim() || 'أثر طيب - لا ينقطع: رسالة اختبار النشر الآلي عبر منصة أثر';
-      const draftPageId = pageIdInput.value.trim();
-      const draftToken = tokenInput.value.trim();
+      const draftPageId = window.AtharApi.normalizePageIdInput(pageIdInput.value);
+      const draftToken = window.AtharApi.normalizeTokenInput(tokenInput.value);
       const useDraft = targetAccountId === '__draft__' || !targetAccountId;
       const selectedAcc = !useDraft ? accounts.find((a) => a.id === targetAccountId) : null;
 
@@ -1007,14 +1462,15 @@
           post_id: '',
           message: 'يرجى اختيار صفحة محفوظة أو إدخال معرّف الصفحة ورمز الوصول في النموذج أولاً.'
         };
-        renderScheduler();
+        renderTestResultBox();
         return;
       }
 
       runTestPostBtn.disabled = true;
+      runTestPostBtn.textContent = 'جاري إرسال الاختبار...';
       try {
         if (window.AtharApi.hasLiveSession()) {
-          let payload = {
+          const payload = {
             message: cleanMsg,
             platform: selectedAcc ? selectedAcc.platform : platformSelect.value || 'facebook'
           };
@@ -1096,56 +1552,34 @@
         };
       } finally {
         runTestPostBtn.disabled = false;
-        await renderScheduler();
+        runTestPostBtn.textContent = 'اختبار منشور تجريبي مباشر';
+        renderTestResultBox();
       }
     }
 
     runTestPostBtn.addEventListener('click', () => executeDirectTestPost(testAccountSelect.value));
+    testCard.append(testTargetWrap, testMsgWrap, runTestPostBtn, testResultContainer);
+    renderTestResultBox();
 
-    testCard.append(testTargetWrap, testMsgWrap, runTestPostBtn);
-
-    if (schedulerTestResult) {
-      const box = el(
-        'div',
-        'response-box ' + (schedulerTestResult.ok ? 'is-success' : 'is-error')
-      );
-      const modeDesc =
-        schedulerTestResult.mode === 'simulation'
-          ? 'وضع المحاكاة'
-          : schedulerTestResult.mode === 'live_meta'
-            ? 'نشر فعلي عبر Meta Graph API'
-            : 'معاينة محلية';
-      box.appendChild(
-        el(
-          'strong',
-          '',
-          'حالة الطلب: ' +
-            (schedulerTestResult.ok ? 'نجاح' : 'خطأ') +
-            ' (رمز الاستجابة: ' +
-            (schedulerTestResult.status_code || (schedulerTestResult.ok ? 200 : 400)) +
-            ') · ' +
-            modeDesc
-        )
-      );
-      box.appendChild(el('div', '', 'رسالة الخادم: ' + schedulerTestResult.message));
-      if (schedulerTestResult.post_id) {
-        box.appendChild(el('div', 'mono', 'معرّف المنشور (post_id): ' + schedulerTestResult.post_id));
-      }
-      testCard.appendChild(box);
-    }
-
+    formCard.appendChild(connectForm);
     topGrid.append(formCard, testCard);
     wrap.appendChild(topGrid);
 
-    // 2. Connected Pages List
+    // 2. Connected Pages List (updated in-place without rebuilding connectForm)
     const accCard = el('section', 'card form-stack');
-    accCard.appendChild(el('h3', '', 'الصفحات المرتبطة (' + accounts.length + ')'));
+    accCard.id = 'connected-pages-section';
 
-    if (accounts.length === 0) {
-      accCard.appendChild(
-        el('p', 'meta-text', 'لا توجد صفحات مرتبطة حالياً. أضف معرّف الصفحة ورمز الوصول من النموذج أعلاه.')
-      );
-    } else {
+    function renderConnectedPagesSection() {
+      accCard.replaceChildren();
+      accCard.appendChild(el('h3', '', 'الصفحات المرتبطة (' + accounts.length + ')'));
+
+      if (accounts.length === 0) {
+        accCard.appendChild(
+          el('p', 'meta-text', 'لا توجد صفحات مرتبطة حالياً. أضف معرّف الصفحة ورمز الوصول من النموذج أعلاه.')
+        );
+        return;
+      }
+
       const accList = el('div', 'account-list');
       accounts.forEach((acc) => {
         const isSim = window.AtharApi.isSimulationAccount(acc);
@@ -1190,9 +1624,9 @@
         const editBtn = el('button', 'btn btn-secondary btn-sm', 'تعديل الرمز/المعرّف');
         editBtn.type = 'button';
         editBtn.addEventListener('click', () => {
-          schedulerEditPageId = acc.id || acc.page_id;
-          renderScheduler();
-          window.scrollTo({ top: 0, behavior: 'smooth' });
+          applyAccountToEditForm(acc);
+          formCard.scrollIntoView({ behavior: 'smooth', block: 'start' });
+          tokenInput.focus();
         });
 
         const deleteBtn = el('button', 'btn btn-danger btn-sm', 'حذف');
@@ -1206,11 +1640,12 @@
                 { method: 'DELETE' }
               );
             }
-            const remaining = accounts.filter((a) => a.id !== acc.id);
-            demo.accounts = remaining;
-            window.AtharApi.saveAccountsBackup(activeWorkspaceId, remaining);
+            accounts = accounts.filter((a) => a.id !== acc.id);
+            demo.accounts = accounts;
+            window.AtharApi.saveAccountsBackup(activeWorkspaceId, accounts);
             showToast('تم حذف الصفحة وفصلها بنجاح');
-            await renderScheduler();
+            renderConnectedPagesSection();
+            syncAccountDropdowns();
           } catch (err) {
             showToast(err.message || 'تعذر حذف الصفحة', true);
           } finally {
@@ -1224,7 +1659,228 @@
       });
       accCard.appendChild(accList);
     }
+
     wrap.appendChild(accCard);
+
+    // Helper to keep test & schedule dropdowns synced in-place after connecting/deleting pages
+    const sPageSelect = el('select', 'select');
+    sPageSelect.id = 'sched-page-select';
+
+    function syncAccountDropdowns() {
+      const prevTestVal = testAccountSelect.value;
+      testAccountSelect.replaceChildren();
+      if (accounts.length === 0) {
+        const opt = el('option', '', 'استخدام البيانات المدخلة في النموذج المجاور');
+        opt.value = '__draft__';
+        testAccountSelect.appendChild(opt);
+      } else {
+        accounts.forEach((acc) => {
+          const modeText = window.AtharApi.isSimulationAccount(acc)
+            ? 'محاكاة'
+            : acc.connection_status === 'connected'
+              ? 'حقيقي متصل'
+              : 'بانتظار الرمز';
+          const opt = el(
+            'option',
+            '',
+            (acc.page_name || window.AtharApi.REAL_PILOT_PAGE_NAME) + ' (' + acc.page_id + ' · ' + modeText + ')'
+          );
+          opt.value = acc.id;
+          testAccountSelect.appendChild(opt);
+        });
+        const draftOpt = el('option', '', 'استخدام المعرّف والرمز المدخلين في النموذج');
+        draftOpt.value = '__draft__';
+        testAccountSelect.appendChild(draftOpt);
+        if (accounts.some((a) => a.id === prevTestVal)) {
+          testAccountSelect.value = prevTestVal;
+        }
+      }
+
+      const prevSchedVal = sPageSelect.value;
+      sPageSelect.replaceChildren();
+      if (accounts.length === 0) {
+        const opt = el('option', '', 'يرجى ربط صفحة فيسبوك أولاً');
+        opt.value = '';
+        sPageSelect.appendChild(opt);
+      } else {
+        accounts.forEach((acc) => {
+          const opt = el(
+            'option',
+            '',
+            (acc.page_name || window.AtharApi.REAL_PILOT_PAGE_NAME) + ' (' + acc.page_id + ')'
+          );
+          opt.value = acc.id;
+          sPageSelect.appendChild(opt);
+        });
+        if (accounts.some((a) => a.id === prevSchedVal)) {
+          sPageSelect.value = prevSchedVal;
+        } else {
+          const pilot = accounts.find((a) => a.page_id === window.AtharApi.REAL_PILOT_PAGE_ID) || accounts[0];
+          if (pilot) sPageSelect.value = pilot.id;
+        }
+      }
+    }
+
+    renderConnectedPagesSection();
+    syncAccountDropdowns();
+
+    // Connect Form Submit: strict e.preventDefault(), never hides/removes button, updates in-place
+    connectForm.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+
+      const cleanPageId = window.AtharApi.normalizePageIdInput(pageIdInput.value);
+      const cleanPageName = pageNameInput.value.trim() || window.AtharApi.REAL_PILOT_PAGE_NAME;
+      const cleanToken = window.AtharApi.normalizeTokenInput(tokenInput.value);
+      const cleanPlatform = platformSelect.value === 'instagram' ? 'instagram' : 'facebook';
+
+      // Reflect normalized inputs back cleanly
+      pageIdInput.value = cleanPageId;
+      pageNameInput.value = cleanPageName;
+      tokenInput.value = cleanToken;
+
+      if (!/^\d{5,32}$/.test(cleanPageId)) {
+        const msg = 'يرجى إدخال معرّف الصفحة الرقمي الصحيح (أرقام فقط، مثل: 1451526404715614)';
+        setConnectFormStatus(msg, true);
+        showToast(msg, true);
+        pageIdInput.focus();
+        return;
+      }
+
+      if (!cleanToken || cleanToken.length < 8) {
+        const msg = 'يرجى إدخال رمز الوصول الممدد (Extended Page Access Token) غير فارغ';
+        setConnectFormStatus(msg, true);
+        showToast(msg, true);
+        tokenInput.focus();
+        return;
+      }
+
+      setConnectFormStatus('', false);
+      savePageBtn.disabled = true;
+      savePageBtn.textContent = 'جاري الربط والحفظ...';
+      savePageBtn.classList.remove('hidden');
+      savePageBtn.style.display = '';
+
+      try {
+        if (window.AtharApi.hasLiveSession()) {
+          const payload = {
+            platform: cleanPlatform,
+            page_id: cleanPageId,
+            page_name: cleanPageName,
+            access_token: cleanToken
+          };
+          if (schedulerEditPageId) {
+            payload.account_id = schedulerEditPageId;
+          }
+
+          const res = await window.AtharApi.request(
+            '/api/v1/workspaces/' + activeWorkspaceId + '/social-accounts',
+            {
+              method: 'POST',
+              body: JSON.stringify(payload)
+            }
+          );
+
+          const savedAcc = res.account || {};
+          const mergedAcc = {
+            id: savedAcc.id || schedulerEditPageId || cleanPageId,
+            workspace_id: savedAcc.workspace_id || activeWorkspaceId,
+            platform: savedAcc.platform || cleanPlatform,
+            page_id: savedAcc.page_id || cleanPageId,
+            page_name: savedAcc.page_name || cleanPageName,
+            token_hint: savedAcc.token_hint || window.AtharApi.maskTokenHint(cleanToken),
+            is_simulation:
+              typeof savedAcc.is_simulation === 'boolean'
+                ? savedAcc.is_simulation
+                : window.AtharApi.isSimulationToken(cleanToken),
+            token_expires_at: savedAcc.token_expires_at || null,
+            connection_status: savedAcc.connection_status || 'connected',
+            created_at: savedAcc.created_at || new Date().toISOString()
+          };
+
+          memoryDraftTokens[mergedAcc.page_id] = cleanToken;
+          accounts = window.AtharApi.sanitizeAccountRecords(
+            [
+              mergedAcc,
+              ...accounts.filter(
+                (a) =>
+                  a.id !== mergedAcc.id &&
+                  !(a.page_id === mergedAcc.page_id && a.platform === mergedAcc.platform)
+              )
+            ],
+            activeWorkspaceId
+          );
+          demo.accounts = accounts;
+          // Metadata-only backup in localStorage (full access_token is never stored in browser)
+          window.AtharApi.saveAccountsBackup(activeWorkspaceId, accounts);
+
+          schedulerEditPageId = null;
+          formTitle.textContent = 'ربط وحفظ صفحة فيسبوك (Meta)';
+          cancelEditBtn.classList.add('hidden');
+          tokenInput.value = '';
+
+          renderConnectedPagesSection();
+          syncAccountDropdowns();
+          testAccountSelect.value = mergedAcc.id;
+          sPageSelect.value = mergedAcc.id;
+
+          const okMsg = 'تم ربط وحفظ الصفحة بنجاح في قاعدة البيانات السحابية';
+          setConnectFormStatus(okMsg + ' (' + mergedAcc.token_hint + ')', false);
+          showToast(okMsg);
+        } else {
+          const hint = window.AtharApi.maskTokenHint(cleanToken);
+          const isSim = window.AtharApi.isSimulationToken(cleanToken);
+          memoryDraftTokens[cleanPageId] = cleanToken;
+          const existingIdx = accounts.findIndex(
+            (a) => a.page_id === cleanPageId && a.platform === cleanPlatform
+          );
+          const localAcc = {
+            id: existingIdx >= 0 ? accounts[existingIdx].id : 'acc-' + Date.now(),
+            workspace_id: activeWorkspaceId,
+            platform: cleanPlatform,
+            page_id: cleanPageId,
+            page_name: cleanPageName,
+            token_hint: hint,
+            is_simulation: isSim,
+            connection_status: 'connected'
+          };
+          accounts = window.AtharApi.sanitizeAccountRecords(
+            [
+              localAcc,
+              ...accounts.filter(
+                (a) => a.id !== localAcc.id && !(a.page_id === cleanPageId && a.platform === cleanPlatform)
+              )
+            ],
+            activeWorkspaceId
+          );
+          demo.accounts = accounts;
+          window.AtharApi.saveAccountsBackup(activeWorkspaceId, accounts);
+
+          schedulerEditPageId = null;
+          formTitle.textContent = 'ربط وحفظ صفحة فيسبوك (Meta)';
+          cancelEditBtn.classList.add('hidden');
+          tokenInput.value = '';
+
+          renderConnectedPagesSection();
+          syncAccountDropdowns();
+          testAccountSelect.value = localAcc.id;
+          sPageSelect.value = localAcc.id;
+
+          const localMsg = 'تم حفظ بيانات الصفحة محلياً (' + hint + ') — سجّل الدخول للحفظ الدائم في قاعدة البيانات السحابية';
+          setConnectFormStatus(localMsg, false);
+          showToast(localMsg);
+        }
+      } catch (err) {
+        const errMsg = (err && err.message) || 'تعذر ربط وحفظ الصفحة';
+        setConnectFormStatus(errMsg, true);
+        showToast(errMsg, true);
+      } finally {
+        savePageBtn.disabled = false;
+        savePageBtn.textContent = 'ربط وحفظ الصفحة';
+        savePageBtn.classList.remove('hidden');
+        savePageBtn.style.display = '';
+      }
+    });
 
     // 3. Create / Update Automated Schedule Form (Verified Content Only)
     const schedFormCard = el('section', 'card form-stack');
@@ -1274,25 +1930,6 @@
     const sPageWrap = el('div', 'form-stack');
     sPageWrap.style.gap = '6px';
     sPageWrap.appendChild(el('label', 'field-label', 'الصفحة المستهدفة'));
-    const sPageSelect = el('select', 'select');
-    if (accounts.length === 0) {
-      const opt = el('option', '', 'يرجى ربط صفحة فيسبوك أولاً');
-      opt.value = '';
-      sPageSelect.appendChild(opt);
-    } else {
-      accounts.forEach((acc) => {
-        const opt = el(
-          'option',
-          '',
-          (acc.page_name || window.AtharApi.REAL_PILOT_PAGE_NAME) + ' (' + acc.page_id + ')'
-        );
-        opt.value = acc.id;
-        sPageSelect.appendChild(opt);
-      });
-      if (realPilotAccount) {
-        sPageSelect.value = realPilotAccount.id;
-      }
-    }
     sPageWrap.appendChild(sPageSelect);
 
     // Content selection (verified only)
@@ -1636,7 +2273,13 @@
     document.querySelectorAll('.nav-btn').forEach((b) => b.classList.remove('active'));
     btn.classList.add('active');
     activeTab = btn.dataset.tab;
+    sessionStorage.setItem('athar_active_tab', activeTab);
     renderActiveTab();
+  });
+
+  // Sync active nav button highlight on initial load
+  document.querySelectorAll('.nav-btn').forEach((b) => {
+    b.classList.toggle('active', b.dataset.tab === activeTab);
   });
 
   apiInput.value = window.AtharApi.getApiBase();
@@ -1663,8 +2306,13 @@
 
   logoutBtn.addEventListener('click', () => {
     window.AtharApi.clearSession();
-    workspaces = [window.AtharApi.demoState.workspace];
-    activeWorkspaceId = window.AtharApi.demoState.workspace.id;
+    const localList = window.AtharApi.loadLocalWorkspaces();
+    const localDemoBackup = window.AtharApi.loadWorkspaceBackup(window.AtharApi.demoState.workspace.id);
+    if (localDemoBackup) {
+      Object.assign(window.AtharApi.demoState.workspace, localDemoBackup);
+    }
+    workspaces = localList || [window.AtharApi.demoState.workspace];
+    activeWorkspaceId = workspaces[0].id;
     populateWorkspaces();
     syncAuthUI();
     showToast('تم تسجيل الخروج بنجاح');
@@ -1775,10 +2423,31 @@
         // Unauthorized handler clears session if 401; network error retains offline/retry notice
       }
     } else {
+      const localList = window.AtharApi.loadLocalWorkspaces();
+      if (localList && localList.length > 0) {
+        workspaces = localList.map((w) => Object.assign({}, w, window.AtharApi.loadWorkspaceBackup(w.id) || {}));
+      } else {
+        const localBackup = window.AtharApi.loadWorkspaceBackup(window.AtharApi.demoState.workspace.id);
+        if (localBackup) {
+          Object.assign(window.AtharApi.demoState.workspace, localBackup);
+        }
+        workspaces = [window.AtharApi.demoState.workspace];
+      }
+      const savedActiveId = localStorage.getItem('athar_active_workspace_id');
+      if (savedActiveId && workspaces.some((w) => w.id === savedActiveId)) {
+        activeWorkspaceId = savedActiveId;
+      } else if (workspaces[0]) {
+        activeWorkspaceId = workspaces[0].id;
+      }
       populateWorkspaces();
       syncAuthUI();
     }
-    await renderActiveTab();
+
+    const activeEl = document.activeElement;
+    const isTypingInConnectForm = activeEl && activeEl.closest && activeEl.closest('#connect-page-form');
+    if (!isTypingInConnectForm) {
+      await renderActiveTab();
+    }
   }
 
   initApp();

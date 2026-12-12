@@ -71,7 +71,9 @@ export default function App() {
   // Create workspace modal
   const [showNewWsModal, setShowNewWsModal] = useState(false);
   const [newWsName, setNewWsName] = useState('');
-  const [newWsNote, setNewWsNote] = useState('صدقة جارية — اللهم اجعلها أثراً طيباً لا ينقطع');
+  const [newWsDeceased, setNewWsDeceased] = useState('');
+  const [newWsNote, setNewWsNote] = useState('صدقة جارية — اللهم تقبّل هذا العمل واجعله أثراً طيباً لا ينقطع');
+  const [newWsEmail, setNewWsEmail] = useState('');
   const [newWsLimit, setNewWsLimit] = useState(6);
   const [creatingWs, setCreatingWs] = useState(false);
 
@@ -134,6 +136,41 @@ export default function App() {
     }
   }
 
+  async function handleUpdateWorkspaceSettings(payload: {
+    name: string;
+    deceased_name: string;
+    dedication_note: string;
+    contact_email: string;
+    update_account_email?: boolean;
+    timezone: string;
+    daily_post_limit: number;
+  }) {
+    if (!token || !activeWorkspaceId) return;
+    const res = await apiRequest<{
+      saved?: boolean;
+      message?: string;
+      workspace: Workspace;
+      user?: UserProfile;
+      access_token?: string;
+    }>(`/api/v1/workspaces/${activeWorkspaceId}/settings`, token, {
+      method: 'PATCH',
+      body: JSON.stringify(payload)
+    });
+
+    if (res.access_token) {
+      setToken(res.access_token);
+    }
+    if (res.user) {
+      setUser(res.user);
+    }
+    if (res.workspace) {
+      setWorkspaces((prev) => prev.map((w) => (w.id === res.workspace.id ? res.workspace : w)));
+      setDashboard((prev) => (prev ? { ...prev, workspace: res.workspace } : prev));
+    }
+    notify(res.message || 'تم حفظ بيانات المساحة والإعدادات بنجاح');
+    await loadWorkspaceData();
+  }
+
   async function handleCreateWorkspace(e: React.FormEvent) {
     e.preventDefault();
     if (!token) return;
@@ -143,7 +180,9 @@ export default function App() {
         method: 'POST',
         body: JSON.stringify({
           name: newWsName,
+          deceased_name: newWsDeceased,
           dedication_note: newWsNote,
+          contact_email: newWsEmail,
           daily_post_limit: newWsLimit,
           seed_starter_content: true
         })
@@ -151,6 +190,8 @@ export default function App() {
       setWorkspaces((prev) => [...prev, res.workspace]);
       setActiveWorkspaceId(res.workspace.id);
       setNewWsName('');
+      setNewWsDeceased('');
+      setNewWsEmail('');
       setShowNewWsModal(false);
       notify(`تم إنشاء مساحة «${res.workspace.name}» بنجاح`);
     } catch (err) {
@@ -346,7 +387,9 @@ export default function App() {
             <DashboardView
               data={dashboard}
               loading={loadingWorkspace}
+              userEmail={user.email}
               onEngineAction={handleEngineAction}
+              onUpdateSettings={handleUpdateWorkspaceSettings}
               onRefresh={loadWorkspaceData}
               onNavigateTab={(t) => setActiveTab(t as TabId)}
             />
@@ -444,12 +487,33 @@ export default function App() {
                 />
               </div>
               <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">اسم الفقيد / المهدى إليه (اختياري)</label>
+                <input
+                  type="text"
+                  value={newWsDeceased}
+                  onChange={(e) => setNewWsDeceased(e.target.value)}
+                  placeholder="مثال: المرحوم بإذن الله ..."
+                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
+                />
+              </div>
+              <div>
                 <label className="block text-xs font-medium text-slate-700 mb-1">عبارة الإهداء والدعاء</label>
                 <textarea
                   rows={2}
                   value={newWsNote}
                   onChange={(e) => setNewWsNote(e.target.value)}
                   className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">البريد الإلكتروني للإشعارات والتواصل</label>
+                <input
+                  type="email"
+                  dir="ltr"
+                  value={newWsEmail}
+                  onChange={(e) => setNewWsEmail(e.target.value)}
+                  placeholder="name@example.com"
+                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg text-left"
                 />
               </div>
               <div>

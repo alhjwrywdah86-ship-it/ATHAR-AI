@@ -87,6 +87,7 @@ export const SchedulerView: React.FC<SchedulerViewProps> = ({
   const [showToken, setShowToken] = useState(false);
   const [editingAccountId, setEditingAccountId] = useState<string | null>(null);
   const [connecting, setConnecting] = useState(false);
+  const [connectFeedback, setConnectFeedback] = useState<{ msg: string; isError: boolean } | null>(null);
 
   // Direct live test post panel
   const [testAccountId, setTestAccountId] = useState<string>(accounts[0]?.id || '__draft__');
@@ -107,24 +108,50 @@ export const SchedulerView: React.FC<SchedulerViewProps> = ({
   const [scheduling, setScheduling] = useState(false);
   const [processingDue, setProcessingDue] = useState(false);
 
+  function normalizePageId(raw: string): string {
+    const map: Record<string, string> = {
+      '٠': '0', '١': '1', '٢': '2', '٣': '3', '٤': '4',
+      '٥': '5', '٦': '6', '٧': '7', '٨': '8', '٩': '9',
+      '۰': '0', '۱': '1', '۲': '2', '۳': '3', '۴': '4',
+      '۵': '5', '۶': '6', '۷': '7', '۸': '8', '۹': '9'
+    };
+    return raw.replace(/[٠-٩۰-۹]/g, (c) => map[c] || c).replace(/\s+/g, '').trim();
+  }
+
   async function handleConnectPage(e: React.FormEvent) {
     e.preventDefault();
-    const cleanPageId = pageId.trim() || REAL_PILOT_PAGE_ID;
+    e.stopPropagation();
+    const cleanPageId = normalizePageId(pageId);
     const cleanPageName = pageName.trim() || REAL_PILOT_PAGE_NAME;
-    const cleanToken = accessToken.trim();
-    if (!cleanPageId || cleanToken.length < 8) {
-      onNotify('يرجى إدخال معرّف الصفحة الرقمي ورمز الوصول الممدد الحقيقي (EAA...)', true);
+    const cleanToken = accessToken.replace(/\s+/g, '').trim();
+
+    setPageId(cleanPageId);
+    setPageName(cleanPageName);
+    setAccessToken(cleanToken);
+
+    if (!/^\d{5,32}$/.test(cleanPageId)) {
+      const msg = 'يرجى إدخال معرّف الصفحة الرقمي الصحيح (أرقام فقط، مثل: 1451526404715614)';
+      setConnectFeedback({ msg, isError: true });
+      onNotify(msg, true);
+      return;
+    }
+    if (!cleanToken || cleanToken.length < 8) {
+      const msg = 'يرجى إدخال رمز الوصول الممدد الحقيقي (Extended Page Access Token) غير فارغ';
+      setConnectFeedback({ msg, isError: true });
+      onNotify(msg, true);
       return;
     }
 
+    setConnectFeedback(null);
     setConnecting(true);
     try {
-      const res = await apiRequest<{ account?: SocialAccount }>(
+      const res = await apiRequest<{ account?: SocialAccount; message?: string }>(
         `/api/v1/workspaces/${workspaceId}/social-accounts`,
         token,
         {
           method: 'POST',
           body: JSON.stringify({
+            account_id: editingAccountId || undefined,
             platform,
             page_id: cleanPageId,
             page_name: cleanPageName,
@@ -132,18 +159,25 @@ export const SchedulerView: React.FC<SchedulerViewProps> = ({
           })
         }
       );
-      setPageId(REAL_PILOT_PAGE_ID);
-      setPageName(REAL_PILOT_PAGE_NAME);
+      setPageId(cleanPageId);
+      setPageName(res.account?.page_name || cleanPageName);
       setAccessToken('');
       setEditingAccountId(null);
       if (res.account?.id) {
         setTestAccountId(res.account.id);
         setSelectedAccountId(res.account.id);
       }
-      onNotify(`تم حفظ الرمز وتشفيره (${res.account?.token_hint || 'EAA••••'}) وربط الصفحة`);
+      const okMsg = 'تم ربط وحفظ الصفحة بنجاح في قاعدة البيانات السحابية';
+      setConnectFeedback({
+        msg: `${okMsg} (${res.account?.token_hint || 'EAA••••'})`,
+        isError: false
+      });
+      onNotify(okMsg);
       await onRefresh();
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : 'فشل ربط الصفحة', true);
+      const errMsg = err instanceof Error ? err.message : 'فشل ربط الصفحة';
+      setConnectFeedback({ msg: errMsg, isError: true });
+      onNotify(errMsg, true);
     } finally {
       setConnecting(false);
     }
@@ -385,7 +419,7 @@ export const SchedulerView: React.FC<SchedulerViewProps> = ({
             )}
           </div>
 
-          <form onSubmit={handleConnectPage} className="space-y-3">
+          <form onSubmit={handleConnectPage} noValidate className="space-y-3">
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div>
                 <label className="block text-xs font-medium text-slate-700 mb-1">المنصة</label>
@@ -404,7 +438,9 @@ export const SchedulerView: React.FC<SchedulerViewProps> = ({
                 </label>
                 <input
                   type="text"
-                  required
+                  inputMode="numeric"
+                  autoComplete="off"
+                  spellCheck={false}
                   dir="ltr"
                   value={pageId}
                   onChange={(e) => setPageId(e.target.value)}
@@ -420,6 +456,7 @@ export const SchedulerView: React.FC<SchedulerViewProps> = ({
               </label>
               <input
                 type="text"
+                autoComplete="off"
                 value={pageName}
                 onChange={(e) => setPageName(e.target.value)}
                 placeholder={REAL_PILOT_PAGE_NAME}
@@ -434,7 +471,8 @@ export const SchedulerView: React.FC<SchedulerViewProps> = ({
               <div className="flex items-stretch gap-2">
                 <input
                   type={showToken ? 'text' : 'password'}
-                  required
+                  autoComplete="off"
+                  spellCheck={false}
                   dir="ltr"
                   value={accessToken}
                   onChange={(e) => setAccessToken(e.target.value)}
@@ -452,12 +490,24 @@ export const SchedulerView: React.FC<SchedulerViewProps> = ({
               </div>
             </div>
 
+            {connectFeedback && (
+              <div
+                className={`p-3 rounded-lg border text-xs font-semibold ${
+                  connectFeedback.isError
+                    ? 'bg-red-50 border-red-200 text-red-900'
+                    : 'bg-emerald-50 border-emerald-200 text-emerald-950'
+                }`}
+              >
+                {connectFeedback.msg}
+              </div>
+            )}
+
             <button
               type="submit"
               disabled={connecting}
-              className="w-full py-2.5 px-4 text-xs font-semibold bg-[#14532d] hover:bg-[#114525] text-white rounded-lg"
+              className="w-full min-h-[44px] py-2.5 px-4 text-xs font-semibold bg-[#14532d] hover:bg-[#114525] disabled:opacity-70 text-white rounded-lg flex items-center justify-center"
             >
-              {connecting ? 'جاري التشفير والحفظ...' : 'ربط وحفظ الصفحة'}
+              {connecting ? 'جاري الربط والحفظ...' : 'ربط وحفظ الصفحة'}
             </button>
           </form>
         </section>

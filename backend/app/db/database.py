@@ -29,9 +29,24 @@ SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 
 def init_db() -> None:
     Base.metadata.create_all(bind=engine)
-    if not settings.DATABASE_URL.startswith("sqlite"):
+    if settings.DATABASE_URL.startswith("sqlite"):
         try:
             with engine.begin() as conn:
+                cols = {
+                    row[1]
+                    for row in conn.execute(text("PRAGMA table_info(workspaces)")).fetchall()
+                }
+                if "deceased_name" not in cols:
+                    conn.execute(text("ALTER TABLE workspaces ADD COLUMN deceased_name VARCHAR(180) NOT NULL DEFAULT ''"))
+                if "contact_email" not in cols:
+                    conn.execute(text("ALTER TABLE workspaces ADD COLUMN contact_email VARCHAR(255) NOT NULL DEFAULT ''"))
+        except Exception:
+            pass
+    else:
+        try:
+            with engine.begin() as conn:
+                conn.execute(text("ALTER TABLE workspaces ADD COLUMN IF NOT EXISTS deceased_name VARCHAR(180) NOT NULL DEFAULT ''"))
+                conn.execute(text("ALTER TABLE workspaces ADD COLUMN IF NOT EXISTS contact_email VARCHAR(255) NOT NULL DEFAULT ''"))
                 conn.execute(text("ALTER TABLE publish_schedule DROP CONSTRAINT IF EXISTS ck_sched_recurrence"))
                 conn.execute(
                     text(
@@ -196,12 +211,14 @@ SEED_ITEMS = [
 ]
 
 
-def seed_pilot_workspace(db: Session, owner_user_id: str) -> Workspace:
+def seed_pilot_workspace(db: Session, owner_user_id: str, owner_email: str = "") -> Workspace:
     now = datetime.now(timezone.utc)
     ws = Workspace(
         owner_user_id=owner_user_id,
         name="أثر طيب | لا ينقطع",
-        dedication_note="صدقة جارية على روح الفقيد — اللهم اغفر له وارحمه واجعل هذا العمل في ميزان حسناته",
+        deceased_name="",
+        dedication_note="صدقة جارية — اللهم اغفر له وارحمه واجعل هذا العمل خالصاً لوجهك الكريم أثراً طيباً لا ينقطع",
+        contact_email=(owner_email or "").strip().lower(),
         timezone="Asia/Aden",
         engine_status="running",
         daily_post_limit=6,

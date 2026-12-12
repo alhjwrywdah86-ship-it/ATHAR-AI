@@ -34,8 +34,10 @@ export function initDatabase(): void {
     CREATE TABLE IF NOT EXISTS workspaces (
       id TEXT PRIMARY KEY,
       owner_user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-      name TEXT NOT NULL DEFAULT 'أثر طيب | لا ينقطع',
+      name TEXT NOT NULL DEFAULT 'مساحة الصدقة الجارية',
+      deceased_name TEXT NOT NULL DEFAULT '',
       dedication_note TEXT DEFAULT '',
+      contact_email TEXT NOT NULL DEFAULT '',
       timezone TEXT NOT NULL DEFAULT 'Asia/Aden',
       engine_status TEXT NOT NULL DEFAULT 'running' CHECK (engine_status IN ('running', 'paused', 'stopped')),
       daily_post_limit INTEGER NOT NULL DEFAULT 6,
@@ -148,6 +150,14 @@ export function initDatabase(): void {
     `);
     db.exec('PRAGMA foreign_keys = ON;');
   }
+
+  const wsCols = (db.prepare(`PRAGMA table_info(workspaces)`).all() as Array<{ name: string }>).map((c) => c.name);
+  if (!wsCols.includes('deceased_name')) {
+    db.exec(`ALTER TABLE workspaces ADD COLUMN deceased_name TEXT NOT NULL DEFAULT ''`);
+  }
+  if (!wsCols.includes('contact_email')) {
+    db.exec(`ALTER TABLE workspaces ADD COLUMN contact_email TEXT NOT NULL DEFAULT ''`);
+  }
 }
 
 export function migrateLegacyPageBindings(workspaceId: string): void {
@@ -202,18 +212,19 @@ export function migrateLegacyPageBindings(workspaceId: string): void {
   }
 }
 
-export function seedPilotWorkspaceForUser(userId: string): string {
+export function seedPilotWorkspaceForUser(userId: string, ownerEmail = ''): string {
   const workspaceId = crypto.randomUUID();
   const now = new Date().toISOString();
 
   db.prepare(`
-    INSERT INTO workspaces (id, owner_user_id, name, dedication_note, timezone, engine_status, daily_post_limit, created_at)
-    VALUES (?, ?, ?, ?, ?, 'running', 6, ?)
+    INSERT INTO workspaces (id, owner_user_id, name, deceased_name, dedication_note, contact_email, timezone, engine_status, daily_post_limit, created_at)
+    VALUES (?, ?, ?, '', ?, ?, ?, 'running', 6, ?)
   `).run(
     workspaceId,
     userId,
     'أثر طيب | لا ينقطع',
-    'صدقة جارية على روح الفقيد — اللهم اغفر له وارحمه واجعل هذا العمل في ميزان حسناته',
+    'صدقة جارية — اللهم اغفر له وارحمه واجعل هذا العمل خالصاً لوجهك الكريم أثراً طيباً لا ينقطع',
+    (ownerEmail || '').trim().toLowerCase(),
     'Asia/Aden',
     now
   );

@@ -14,7 +14,9 @@
     workspace: {
       id: 'demo-pilot-ws',
       name: 'أثر طيب | لا ينقطع',
-      dedication_note: 'صدقة جارية على روح الفقيد — اللهم اغفر له وارحمه واجعل هذا العمل في ميزان حسناته',
+      deceased_name: '',
+      dedication_note: 'صدقة جارية — اللهم تقبّل هذا العمل واجعله أثراً طيباً لا ينقطع',
+      contact_email: '',
       engine_status: 'running',
       daily_post_limit: 6,
       timezone: 'Asia/Aden'
@@ -104,7 +106,7 @@
 
   function getApiBase() {
     const stored = localStorage.getItem(API_URL_STORAGE_KEY);
-    if (stored === null) {
+    if (stored === null || !stored.trim()) {
       return DEFAULT_API_BASE;
     }
     return normalizeApiBase(stored);
@@ -216,13 +218,33 @@
     }
 
     if (!resp.ok) {
-      throw new Error(data.detail || data.error || 'خطأ في الخادم (' + resp.status + ')');
+      const detailMsg = Array.isArray(data.detail)
+        ? data.detail.map((d) => (d && d.msg ? d.msg : String(d))).filter(Boolean).join(' · ')
+        : data.detail;
+      throw new Error(detailMsg || data.error || 'خطأ في الخادم (' + resp.status + ')');
     }
     return data;
   }
 
+  function normalizePageIdInput(raw) {
+    const arabicDigits = {
+      '٠': '0', '١': '1', '٢': '2', '٣': '3', '٤': '4',
+      '٥': '5', '٦': '6', '٧': '7', '٨': '8', '٩': '9',
+      '۰': '0', '۱': '1', '۲': '2', '۳': '3', '۴': '4',
+      '۵': '5', '۶': '6', '۷': '7', '۸': '8', '۹': '9'
+    };
+    return String(raw || '')
+      .replace(/[٠-٩۰-۹]/g, (ch) => arabicDigits[ch] || ch)
+      .replace(/\s+/g, '')
+      .trim();
+  }
+
+  function normalizeTokenInput(raw) {
+    return String(raw || '').replace(/\s+/g, '').trim();
+  }
+
   function maskTokenHint(token) {
-    const clean = String(token || '').trim();
+    const clean = normalizeTokenInput(token);
     if (!clean) return '••••••••';
     if (clean.length <= 6) return clean.slice(0, 2) + '••••';
     return clean.slice(0, 4) + '••••' + clean.slice(-4);
@@ -247,7 +269,7 @@
 
     accounts.forEach((acc) => {
       if (!acc) return;
-      let pid = String(acc.page_id || '').trim();
+      let pid = normalizePageIdInput(acc.page_id || '') || String(acc.page_id || '').trim();
       let pname = String(acc.page_name || '').trim();
       if (pid === LEGACY_DEMO_PAGE_ID) {
         if (hasRealPilot) return;
@@ -268,8 +290,9 @@
         page_name: pname,
         token_hint: acc.token_hint || 'EAA••••',
         is_simulation: isSimulationAccount(acc),
+        token_expires_at: acc.token_expires_at || null,
         connection_status: acc.connection_status || 'connected',
-        saved_locally_at: acc.saved_locally_at || new Date().toISOString()
+        created_at: acc.created_at || new Date().toISOString()
       });
     });
     return cleaned;
@@ -359,6 +382,114 @@
     return parsed.toISOString();
   }
 
+  function workspaceBackupKey(workspaceId) {
+    return 'athar_workspace_backup_' + String(workspaceId || 'default');
+  }
+
+  function localWorkspacesListKey() {
+    return 'athar_local_workspaces_list';
+  }
+
+  function saveWorkspaceBackup(workspace) {
+    if (!workspace || !workspace.id) return;
+    const clean = {
+      id: workspace.id,
+      owner_user_id: workspace.owner_user_id || '',
+      name: String(workspace.name || '').trim() || 'مساحة الصدقة الجارية',
+      deceased_name: String(workspace.deceased_name || '').trim(),
+      dedication_note: String(workspace.dedication_note || '').trim(),
+      contact_email: String(workspace.contact_email || '').trim().toLowerCase(),
+      timezone: String(workspace.timezone || 'Asia/Aden').trim() || 'Asia/Aden',
+      engine_status: workspace.engine_status || 'running',
+      daily_post_limit: Math.min(50, Math.max(1, Number(workspace.daily_post_limit) || 6))
+    };
+    localStorage.setItem(workspaceBackupKey(clean.id), JSON.stringify(clean));
+  }
+
+  function loadWorkspaceBackup(workspaceId) {
+    try {
+      const raw = localStorage.getItem(workspaceBackupKey(workspaceId));
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      return parsed && parsed.id ? parsed : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function saveLocalWorkspaces(list) {
+    if (!Array.isArray(list)) return;
+    localStorage.setItem(localWorkspacesListKey(), JSON.stringify(list));
+  }
+
+  function loadLocalWorkspaces() {
+    try {
+      const raw = localStorage.getItem(localWorkspacesListKey());
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed) && parsed.length > 0 ? parsed : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function isValidEmail(email) {
+    const clean = String(email || '').trim();
+    if (!clean) return true;
+    return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(clean);
+  }
+
+  function generateDedicationTemplates(deceasedName, workspaceName) {
+    const person = String(deceasedName || '').trim();
+    const wsTitle = String(workspaceName || '').trim() || 'أثر';
+    if (person) {
+      return [
+        {
+          id: 'deceased_mercy',
+          label: 'دعاء شامل للفقيد',
+          text: 'صدقة جارية على روح ' + person + ' — اللهم اغفر له وارحمه، وعافه واعف عنه، وأكرم نزله، ووسّع مدخله، واجعل هذا العمل نوراً وأثراً لا ينقطع في ميزان حسناته.'
+        },
+        {
+          id: 'deceased_light',
+          label: 'دعاء قصير مؤثر',
+          text: 'صدقة جارية عن ' + person + ' رحمه الله — اللهم آنس وحشته وأنِر قبره وتقبّل كل حرف وذكر في صحائف أعماله.'
+        },
+        {
+          id: 'parents_dua',
+          label: 'دعاء للوالدين / العائلة',
+          text: 'صدقة جارية على روح ' + person + ' — اللهم ارحمهما كما ربّياني صغيراً، واجمعنا بهما في الفردوس الأعلى من غير حساب ولا سابق عذاب.'
+        },
+        {
+          id: 'card_footer',
+          label: 'صيغة مخصصة للبطاقات',
+          text: wsTitle + ' · صدقة جارية على روح ' + person + ' — لا تنسوه من صالح دعائكم.'
+        }
+      ];
+    }
+    return [
+      {
+        id: 'general_charity',
+        label: 'صدقة جارية عامة',
+        text: 'صدقة جارية لوجه الله الكريم — اللهم تقبّل هذا العمل واجعله علماً يُنتفع به وأثراً طيباً لا ينقطع إلى يوم الدين.'
+      },
+      {
+        id: 'parents_general',
+        label: 'دعاء للوالدين والأهل',
+        text: 'صدقة جارية عنّي وعن والديّ وأهلي والمسلمين أجمعين — اللهم اغفر لنا وارحمنا وتقبّل منا صالح الأعمال.'
+      },
+      {
+        id: 'deceased_general',
+        label: 'دعاء لفقيد',
+        text: 'صدقة جارية على روح الفقيد — اللهم اغفر له وارحمه وعافه واعف عنه واجعل قبره روضة من رياض الجنة.'
+      },
+      {
+        id: 'card_footer_general',
+        label: 'صيغة مخصصة للبطاقات',
+        text: wsTitle + ' · اجعل الخير أثراً لا ينقطع — انشرها بنية الصدقة الجارية.'
+      }
+    ];
+  }
+
   global.AtharApi = {
     DEFAULT_API_BASE,
     REAL_PILOT_PAGE_ID,
@@ -376,6 +507,8 @@
     hasLiveSession,
     onUnauthorized,
     request,
+    normalizePageIdInput,
+    normalizeTokenInput,
     maskTokenHint,
     isSimulationToken,
     isSimulationAccount,
@@ -384,6 +517,12 @@
     loadAccountsBackup,
     saveSchedulesBackup,
     loadSchedulesBackup,
+    saveWorkspaceBackup,
+    loadWorkspaceBackup,
+    saveLocalWorkspaces,
+    loadLocalWorkspaces,
+    isValidEmail,
+    generateDedicationTemplates,
     formatAdenDateTime,
     utcIsoToAdenInput,
     adenInputToUtcIso,

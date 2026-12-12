@@ -27,7 +27,9 @@ interface AuthenticatedRequest extends Request {
     id: string;
     owner_user_id: string;
     name: string;
+    deceased_name: string;
     dedication_note: string;
+    contact_email: string;
     timezone: string;
     engine_status: string;
     daily_post_limit: number;
@@ -150,7 +152,7 @@ async function startServer() {
       VALUES (?, ?, ?, ?, 1, ?)
     `).run(userId, cleanName, cleanEmail, passwordHash, now);
 
-    const pilotWorkspaceId = seedPilotWorkspaceForUser(userId);
+    const pilotWorkspaceId = seedPilotWorkspaceForUser(userId, cleanEmail);
     const token = signJwt({ sub: userId, email: cleanEmail, name: cleanName });
     const workspaces = db.prepare('SELECT * FROM workspaces WHERE owner_user_id = ? ORDER BY created_at ASC').all(userId);
 
@@ -184,12 +186,13 @@ async function startServer() {
     }
 
     const token = signJwt({ sub: user.id, email: user.email, name: user.full_name });
-    const workspaces = db.prepare('SELECT * FROM workspaces WHERE owner_user_id = ? ORDER BY created_at ASC').all(user.id);
+    const workspaces = db.prepare('SELECT * FROM workspaces WHERE owner_user_id = ? ORDER BY created_at ASC').all(user.id) as Array<{ id: string }>;
 
     res.json({
       access_token: token,
       user: { id: user.id, full_name: user.full_name, email: user.email },
-      workspaces
+      workspaces,
+      active_workspace_id: workspaces[0]?.id || null
     });
   });
 
@@ -213,9 +216,11 @@ async function startServer() {
   });
 
   app.post('/api/v1/workspaces', requireAuth, (req: AuthenticatedRequest, res) => {
-    const { name, dedication_note, timezone, daily_post_limit, seed_starter_content } = req.body as {
+    const { name, deceased_name, dedication_note, contact_email, timezone, daily_post_limit, seed_starter_content } = req.body as {
       name?: string;
+      deceased_name?: string;
       dedication_note?: string;
+      contact_email?: string;
       timezone?: string;
       daily_post_limit?: number;
       seed_starter_content?: boolean;
@@ -223,22 +228,34 @@ async function startServer() {
 
     const wsName = (name || '').trim();
     if (wsName.length < 2) {
-      res.status(400).json({ error: 'يرجى إدخال اسم مساحة العمل' });
+      res.status(422).json({ error: 'يرجى إدخال اسم المساحة (حرفان على الأقل)' });
+      return;
+    }
+
+    const cleanDeceased = (deceased_name || '').trim().slice(0, 180);
+    const cleanEmail = (contact_email || '').trim().toLowerCase();
+    if (cleanEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      res.status(422).json({ error: 'صيغة البريد الإلكتروني غير صحيحة' });
       return;
     }
 
     const wsId = crypto.randomUUID();
     const now = new Date().toISOString();
     const limit = Math.min(50, Math.max(1, Number(daily_post_limit) || 6));
+    const defaultNote = cleanDeceased
+      ? `صدقة جارية على روح ${cleanDeceased} — اللهم اغفر له وارحمه واجعل هذا العمل خالصاً لوجهك الكريم`
+      : 'صدقة جارية — اللهم تقبّل هذا العمل واجعله أثراً طيباً لا ينقطع';
 
     db.prepare(`
-      INSERT INTO workspaces (id, owner_user_id, name, dedication_note, timezone, engine_status, daily_post_limit, created_at)
-      VALUES (?, ?, ?, ?, ?, 'running', ?, ?)
+      INSERT INTO workspaces (id, owner_user_id, name, deceased_name, dedication_note, contact_email, timezone, engine_status, daily_post_limit, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, 'running', ?, ?)
     `).run(
       wsId,
       req.user!.sub,
       wsName,
-      (dedication_note || 'صدقة جارية — اللهم اجعلها أثراً طيباً لا ينقطع').trim(),
+      cleanDeceased,
+      (dedication_note || '').trim() || defaultNote,
+      cleanEmail || req.user!.email,
       (timezone || 'Asia/Aden').trim(),
       limit,
       now
@@ -283,29 +300,82 @@ async function startServer() {
     res.status(201).json({ workspace });
   });
 
-  app.patch('/api/v1/workspaces/:workspaceId', requireAuth, requireWorkspaceOwner, (req: AuthenticatedRequest, res) => {
-    const { name, dedication_note, timezone, daily_post_limit, engine_status } = req.body as {
+  function updateWorkspaceSettingsHandler(req: AuthenticatedRequest, res: Response) {
+    const {
+      name,
+      deceased_name,
+      dedication_note,
+      contact_email,
+      update_account_email,
+      timezone,
+      daily_post_limit,
+      engine_status
+    } = req.body as {
       name?: string;
+      deceased_name?: string;
       dedication_note?: string;
+      contact_email?: string;
+      update_account_email?: boolean;
       timezone?: string;
       daily_post_limit?: number;
       engine_status?: 'running' | 'paused' | 'stopped';
     };
+
     const ws = req.workspace!;
-    const updatedName = (name ?? ws.name).trim();
-    const updatedNote = (dedication_note ?? ws.dedication_note).trim();
+    const updatedName = name !== undefined ? name.trim() : ws.name;
+    if (updatedName.length < 2 || updatedName.length > 180) {
+      res.status(422).json({ error: 'يرجى إدخال اسم المساحة (من حرفين إلى 180 حرفاً)' });
+      return;
+    }
+
+    const updatedDeceased = deceased_name !== undefined ? deceased_name.trim().slice(0, 180) : (ws.deceased_name || '');
+    const updatedNote = dedication_note !== undefined ? dedication_note.trim() : (ws.dedication_note || '');
+    const updatedEmail = contact_email !== undefined ? contact_email.trim().toLowerCase() : (ws.contact_email || '');
+
+    if (updatedEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(updatedEmail)) {
+      res.status(422).json({ error: 'صيغة البريد الإلكتروني غير صحيحة' });
+      return;
+    }
+
+    let nextUserEmail = req.user!.email;
+    let nextToken: string | undefined;
+    if (update_account_email && updatedEmail && updatedEmail !== req.user!.email) {
+      const conflict = db.prepare('SELECT id FROM users WHERE email = ? AND id != ?').get(updatedEmail, req.user!.sub);
+      if (conflict) {
+        res.status(409).json({ error: 'هذا البريد الإلكتروني مستخدم لحساب آخر' });
+        return;
+      }
+      db.prepare('UPDATE users SET email = ? WHERE id = ?').run(updatedEmail, req.user!.sub);
+      nextUserEmail = updatedEmail;
+      nextToken = signJwt({ sub: req.user!.sub, email: nextUserEmail, name: req.user!.name });
+    }
+
     const updatedTz = (timezone ?? ws.timezone).trim() || 'Asia/Aden';
     const updatedLimit = Math.min(50, Math.max(1, Number(daily_post_limit ?? ws.daily_post_limit) || 6));
     const allowedEngine = new Set(['running', 'paused', 'stopped']);
     const updatedEngine = engine_status && allowedEngine.has(engine_status) ? engine_status : ws.engine_status;
 
     db.prepare(`
-      UPDATE workspaces SET name = ?, dedication_note = ?, timezone = ?, daily_post_limit = ?, engine_status = ? WHERE id = ?
-    `).run(updatedName, updatedNote, updatedTz, updatedLimit, updatedEngine, ws.id);
+      UPDATE workspaces
+      SET name = ?, deceased_name = ?, dedication_note = ?, contact_email = ?, timezone = ?, daily_post_limit = ?, engine_status = ?
+      WHERE id = ?
+    `).run(updatedName, updatedDeceased, updatedNote, updatedEmail, updatedTz, updatedLimit, updatedEngine, ws.id);
 
     const refreshed = db.prepare('SELECT * FROM workspaces WHERE id = ?').get(ws.id);
-    res.json({ workspace: refreshed });
-  });
+    res.json({
+      saved: true,
+      message: 'تم حفظ بيانات المساحة والإعدادات بنجاح في قاعدة البيانات السحابية',
+      workspace: refreshed,
+      user: { id: req.user!.sub, full_name: req.user!.name, email: nextUserEmail },
+      ...(nextToken ? { access_token: nextToken } : {})
+    });
+  }
+
+  app.patch('/api/v1/workspaces/:workspaceId', requireAuth, requireWorkspaceOwner, updateWorkspaceSettingsHandler);
+  app.put('/api/v1/workspaces/:workspaceId', requireAuth, requireWorkspaceOwner, updateWorkspaceSettingsHandler);
+  app.patch('/api/v1/workspaces/:workspaceId/settings', requireAuth, requireWorkspaceOwner, updateWorkspaceSettingsHandler);
+  app.put('/api/v1/workspaces/:workspaceId/settings', requireAuth, requireWorkspaceOwner, updateWorkspaceSettingsHandler);
+  app.post('/api/v1/workspaces/:workspaceId/settings', requireAuth, requireWorkspaceOwner, updateWorkspaceSettingsHandler);
 
   // 1. Dashboard & Engine Control
   app.get('/api/v1/workspaces/:workspaceId/dashboard', requireAuth, requireWorkspaceOwner, (req: AuthenticatedRequest, res) => {
@@ -768,11 +838,29 @@ async function startServer() {
   });
 
   // 5. Social Accounts (Encrypted Server-Side Tokens)
-  app.get('/api/v1/workspaces/:workspaceId/social-accounts', requireAuth, requireWorkspaceOwner, (req: AuthenticatedRequest, res) => {
+  function normalizePageIdServer(raw?: string): string {
+    const map: Record<string, string> = {
+      '٠': '0', '١': '1', '٢': '2', '٣': '3', '٤': '4',
+      '٥': '5', '٦': '6', '٧': '7', '٨': '8', '٩': '9',
+      '۰': '0', '۱': '1', '۲': '2', '۳': '3', '۴': '4',
+      '۵': '5', '۶': '6', '۷': '7', '۸': '8', '۹': '9'
+    };
+    return String(raw || '')
+      .replace(/[٠-٩۰-۹]/g, (ch) => map[ch] || ch)
+      .replace(/\s+/g, '')
+      .trim();
+  }
+
+  function listWorkspaceSocialAccounts(req: AuthenticatedRequest, res: express.Response) {
     const wsId = req.workspace!.id;
     migrateLegacyPageBindings(wsId);
     const rows = db
-      .prepare('SELECT id, workspace_id, platform, page_id, page_name, encrypted_access_token, token_expires_at, connection_status, created_at FROM social_accounts WHERE workspace_id = ? ORDER BY created_at DESC')
+      .prepare(
+        `SELECT id, workspace_id, platform, page_id, page_name, encrypted_access_token, token_expires_at, connection_status, created_at
+         FROM social_accounts
+         WHERE workspace_id = ?
+         ORDER BY (connection_status = 'connected') DESC, created_at DESC`
+      )
       .all(wsId) as Array<{
       id: string;
       workspace_id: string;
@@ -786,7 +874,7 @@ async function startServer() {
     }>;
 
     const accounts = rows.map((row) => {
-      let hint = '••••••••';
+      let hint = 'EAA••••';
       let isSimulation = false;
       try {
         const plain = decryptToken(row.encrypted_access_token);
@@ -797,7 +885,7 @@ async function startServer() {
           isSimulation = plain.startsWith('MOCK_') || plain.startsWith('TEST_') || plain.startsWith('DEMO_');
         }
       } catch {
-        hint = '••••••••';
+        hint = 'EAA••••';
       }
       return {
         id: row.id,
@@ -814,11 +902,13 @@ async function startServer() {
     });
 
     res.json({ accounts });
-  });
+  }
 
-  app.post('/api/v1/workspaces/:workspaceId/social-accounts', requireAuth, requireWorkspaceOwner, (req: AuthenticatedRequest, res) => {
+  function upsertWorkspaceSocialAccount(req: AuthenticatedRequest, res: express.Response) {
     const wsId = req.workspace!.id;
-    const { platform, page_id, page_name, access_token } = req.body as {
+    migrateLegacyPageBindings(wsId);
+    const { account_id, platform, page_id, page_name, access_token } = req.body as {
+      account_id?: string;
       platform?: 'facebook' | 'instagram';
       page_id?: string;
       page_name?: string;
@@ -826,12 +916,20 @@ async function startServer() {
     };
 
     const cleanPlatform = platform === 'instagram' ? 'instagram' : 'facebook';
-    const cleanPageId = (page_id || '').trim();
-    const cleanPageName = (page_name || '').trim() || 'أثر طيب - لا ينقطع';
-    const cleanToken = (access_token || '').trim();
+    const cleanPageId = normalizePageIdServer(page_id);
+    const cleanPageName = (page_name || '').trim() || REAL_PILOT_PAGE_NAME;
+    const cleanToken = (access_token || '').replace(/\s+/g, '').trim();
 
-    if (!cleanPageId || cleanToken.length < 8) {
-      res.status(400).json({ error: 'يرجى إدخال معرّف الصفحة الرقمي ورمز الوصول (Access Token)' });
+    if (!/^\d{5,32}$/.test(cleanPageId)) {
+      res.status(422).json({
+        error: 'معرّف الصفحة الرقمي (Page ID) يجب أن يتكون من أرقام صحيحة فقط (مثال: 1451526404715614)'
+      });
+      return;
+    }
+    if (cleanToken.length < 8) {
+      res.status(422).json({
+        error: 'يرجى إدخال رمز الوصول الممدد (Extended Page Access Token) الصحيح وغير الفارغ'
+      });
       return;
     }
 
@@ -839,17 +937,34 @@ async function startServer() {
     const encrypted = encryptToken(cleanToken);
     const now = new Date().toISOString();
     const expiresAt = new Date(Date.now() + 60 * 24 * 60 * 60 * 1000).toISOString();
-    const existing = db
-      .prepare('SELECT id FROM social_accounts WHERE workspace_id = ? AND platform = ? AND page_id = ?')
-      .get(wsId, cleanPlatform, cleanPageId) as { id: string } | undefined;
+
+    let existing = account_id
+      ? (db
+          .prepare('SELECT id, created_at FROM social_accounts WHERE id = ? AND workspace_id = ?')
+          .get(account_id, wsId) as { id: string; created_at: string } | undefined)
+      : undefined;
+
+    if (!existing) {
+      existing = db
+        .prepare('SELECT id, created_at FROM social_accounts WHERE workspace_id = ? AND platform = ? AND page_id = ?')
+        .get(wsId, cleanPlatform, cleanPageId) as { id: string; created_at: string } | undefined;
+    }
 
     if (existing) {
+      const duplicate = db
+        .prepare('SELECT id, created_at FROM social_accounts WHERE workspace_id = ? AND platform = ? AND page_id = ? AND id != ?')
+        .get(wsId, cleanPlatform, cleanPageId, existing.id) as { id: string; created_at: string } | undefined;
+      if (duplicate) existing = duplicate;
+
       db.prepare(`
         UPDATE social_accounts
-        SET page_name = ?, encrypted_access_token = ?, token_expires_at = ?, connection_status = 'connected'
+        SET platform = ?, page_id = ?, page_name = ?, encrypted_access_token = ?, token_expires_at = ?, connection_status = 'connected'
         WHERE id = ?
-      `).run(cleanPageName, encrypted, expiresAt, existing.id);
+      `).run(cleanPlatform, cleanPageId, cleanPageName, encrypted, expiresAt, existing.id);
+
       res.json({
+        saved: true,
+        message: 'تم ربط وحفظ الصفحة بنجاح في قاعدة البيانات السحابية',
         account: {
           id: existing.id,
           workspace_id: wsId,
@@ -860,7 +975,7 @@ async function startServer() {
           is_simulation: isSimulation,
           token_expires_at: expiresAt,
           connection_status: 'connected',
-          created_at: now
+          created_at: existing.created_at || now
         }
       });
       return;
@@ -873,6 +988,8 @@ async function startServer() {
     `).run(id, wsId, cleanPlatform, cleanPageId, cleanPageName, encrypted, expiresAt, now);
 
     res.status(201).json({
+      saved: true,
+      message: 'تم ربط وحفظ الصفحة بنجاح في قاعدة البيانات السحابية',
       account: {
         id,
         workspace_id: wsId,
@@ -886,7 +1003,14 @@ async function startServer() {
         created_at: now
       }
     });
-  });
+  }
+
+  app.get('/api/v1/workspaces/:workspaceId/social-accounts', requireAuth, requireWorkspaceOwner, listWorkspaceSocialAccounts);
+  app.get('/api/v1/workspaces/:workspaceId/accounts', requireAuth, requireWorkspaceOwner, listWorkspaceSocialAccounts);
+  app.post('/api/v1/workspaces/:workspaceId/social-accounts', requireAuth, requireWorkspaceOwner, upsertWorkspaceSocialAccount);
+  app.post('/api/v1/workspaces/:workspaceId/accounts', requireAuth, requireWorkspaceOwner, upsertWorkspaceSocialAccount);
+  app.put('/api/v1/workspaces/:workspaceId/social-accounts', requireAuth, requireWorkspaceOwner, upsertWorkspaceSocialAccount);
+  app.put('/api/v1/workspaces/:workspaceId/accounts', requireAuth, requireWorkspaceOwner, upsertWorkspaceSocialAccount);
 
   app.post('/api/v1/workspaces/:workspaceId/social-accounts/test-post', requireAuth, requireWorkspaceOwner, async (req: AuthenticatedRequest, res) => {
     const wsId = req.workspace!.id;

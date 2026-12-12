@@ -1,6 +1,7 @@
 import csv
 import io
 import json
+import re
 from datetime import datetime, timedelta, timezone
 from typing import List, Optional
 
@@ -71,15 +72,20 @@ class LoginRequest(BaseModel):
 
 
 class WorkspaceCreateRequest(BaseModel):
-    name: str = Field(min_length=2, max_length=180)
+    name: str = ""
+    deceased_name: str = ""
     dedication_note: str = ""
+    contact_email: str = ""
     timezone: str = "Asia/Aden"
     daily_post_limit: int = Field(default=6, ge=1, le=50)
 
 
 class WorkspaceUpdateRequest(BaseModel):
-    name: Optional[str] = Field(default=None, min_length=2, max_length=180)
+    name: Optional[str] = None
+    deceased_name: Optional[str] = None
     dedication_note: Optional[str] = None
+    contact_email: Optional[str] = None
+    update_account_email: bool = False
     timezone: Optional[str] = None
     daily_post_limit: Optional[int] = Field(default=None, ge=1, le=50)
     engine_status: Optional[str] = None
@@ -121,10 +127,11 @@ class CardCreateRequest(BaseModel):
 
 
 class SocialConnectRequest(BaseModel):
+    account_id: Optional[str] = None
     platform: str = "facebook"
-    page_id: str = Field(min_length=2)
+    page_id: str = ""
     page_name: str = ""
-    access_token: str = Field(min_length=8)
+    access_token: str = ""
 
 
 class SocialTestPostRequest(BaseModel):
@@ -205,6 +212,24 @@ def auth_status(db: Session = Depends(get_db)):
     return {"needsSetup": cnt == 0}
 
 
+EMAIL_REGEX = re.compile(r"^[^\s@]+@[^\s@]+\.[^\s@]+$")
+
+
+def serialize_workspace(ws: Workspace, owner: Optional[User] = None) -> dict:
+    return {
+        "id": ws.id,
+        "owner_user_id": ws.owner_user_id,
+        "name": ws.name,
+        "deceased_name": getattr(ws, "deceased_name", "") or "",
+        "dedication_note": ws.dedication_note or "",
+        "contact_email": (getattr(ws, "contact_email", "") or "").strip() or (owner.email if owner else ""),
+        "timezone": ws.timezone or "Asia/Aden",
+        "engine_status": ws.engine_status or "running",
+        "daily_post_limit": ws.daily_post_limit or 6,
+        "created_at": ws.created_at,
+    }
+
+
 @router.post("/auth/register", status_code=201)
 def register(payload: RegisterRequest, db: Session = Depends(get_db)):
     email = payload.email.strip().lower()
@@ -220,13 +245,13 @@ def register(payload: RegisterRequest, db: Session = Depends(get_db)):
     db.commit()
     db.refresh(user)
 
-    pilot_ws = seed_pilot_workspace(db, user.id)
+    pilot_ws = seed_pilot_workspace(db, user.id, user.email)
     token = create_access_token(user.id, user.email, user.full_name)
     workspaces = db.query(Workspace).filter(Workspace.owner_user_id == user.id).all()
     return {
         "access_token": token,
         "user": {"id": user.id, "full_name": user.full_name, "email": user.email},
-        "workspaces": workspaces,
+        "workspaces": [serialize_workspace(w, user) for w in workspaces],
         "active_workspace_id": pilot_ws.id,
     }
 
@@ -243,7 +268,8 @@ def login(payload: LoginRequest, db: Session = Depends(get_db)):
     return {
         "access_token": token,
         "user": {"id": user.id, "full_name": user.full_name, "email": user.email},
-        "workspaces": workspaces,
+        "workspaces": [serialize_workspace(w, user) for w in workspaces],
+        "active_workspace_id": workspaces[0].id if workspaces else None,
     }
 
 
@@ -252,14 +278,15 @@ def me(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     workspaces = db.query(Workspace).filter(Workspace.owner_user_id == user.id).all()
     return {
         "user": {"id": user.id, "full_name": user.full_name, "email": user.email},
-        "workspaces": workspaces,
+        "workspaces": [serialize_workspace(w, user) for w in workspaces],
     }
 
 
 # --- Workspaces ---
 @router.get("/workspaces")
 def list_workspaces(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    return {"workspaces": db.query(Workspace).filter(Workspace.owner_user_id == user.id).all()}
+    rows = db.query(Workspace).filter(Workspace.owner_user_id == user.id).all()
+    return {"workspaces": [serialize_workspace(w, user) for w in rows]}
 
 
 @router.post("/workspaces", status_code=201)
@@ -268,29 +295,73 @@ def create_workspace(
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
+    clean_name = (payload.name or "").strip()
+    if len(clean_name) < 2 or len(clean_name) > 180:
+        raise HTTPException(status_code=422, detail="يرجى إدخال اسم المساحة (من حرفين إلى 180 حرفاً)")
+
+    clean_deceased = (payload.deceased_name or "").strip()[:180]
+    clean_email = (payload.contact_email or "").strip().lower()
+    if clean_email and not EMAIL_REGEX.fullmatch(clean_email):
+        raise HTTPException(status_code=422, detail="صيغة البريد الإلكتروني غير صحيحة")
+
+    default_note = (
+        f"صدقة جارية على روح {clean_deceased} — اللهم اغفر له وارحمه واجعل هذا العمل خالصاً لوجهك الكريم"
+        if clean_deceased
+        else "صدقة جارية — اللهم تقبّل هذا العمل واجعله أثراً طيباً لا ينقطع"
+    )
+    clean_note = (payload.dedication_note or "").strip() or default_note
+
     ws = Workspace(
         owner_user_id=user.id,
-        name=payload.name.strip(),
-        dedication_note=payload.dedication_note.strip(),
-        timezone=payload.timezone.strip() or "Asia/Aden",
+        name=clean_name,
+        deceased_name=clean_deceased,
+        dedication_note=clean_note,
+        contact_email=clean_email or user.email,
+        timezone=(payload.timezone or "").strip() or "Asia/Aden",
         daily_post_limit=payload.daily_post_limit,
     )
     db.add(ws)
     db.commit()
     db.refresh(ws)
-    return {"workspace": ws}
+    return {"workspace": serialize_workspace(ws, user)}
 
 
 @router.patch("/workspaces/{workspace_id}")
+@router.put("/workspaces/{workspace_id}")
+@router.patch("/workspaces/{workspace_id}/settings")
+@router.put("/workspaces/{workspace_id}/settings")
+@router.post("/workspaces/{workspace_id}/settings")
 def update_workspace(
     payload: WorkspaceUpdateRequest,
     ws: Workspace = Depends(get_owned_workspace),
+    user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
     if payload.name is not None:
-        ws.name = payload.name.strip()
+        clean_name = payload.name.strip()
+        if len(clean_name) < 2 or len(clean_name) > 180:
+            raise HTTPException(status_code=422, detail="يرجى إدخال اسم المساحة (من حرفين إلى 180 حرفاً)")
+        ws.name = clean_name
+
+    if payload.deceased_name is not None:
+        ws.deceased_name = payload.deceased_name.strip()[:180]
+
     if payload.dedication_note is not None:
         ws.dedication_note = payload.dedication_note.strip()
+
+    new_access_token = None
+    if payload.contact_email is not None:
+        clean_email = payload.contact_email.strip().lower()
+        if clean_email and not EMAIL_REGEX.fullmatch(clean_email):
+            raise HTTPException(status_code=422, detail="صيغة البريد الإلكتروني غير صحيحة")
+        ws.contact_email = clean_email
+        if payload.update_account_email and clean_email and clean_email != user.email:
+            conflict = db.query(User).filter(User.email == clean_email, User.id != user.id).first()
+            if conflict:
+                raise HTTPException(status_code=409, detail="هذا البريد الإلكتروني مستخدم لحساب آخر")
+            user.email = clean_email
+            new_access_token = create_access_token(user.id, user.email, user.full_name)
+
     if payload.timezone is not None and payload.timezone.strip():
         ws.timezone = payload.timezone.strip()
     if payload.daily_post_limit is not None:
@@ -299,14 +370,28 @@ def update_workspace(
         if payload.engine_status not in {"running", "paused", "stopped"}:
             raise HTTPException(status_code=400, detail="حالة المحرك غير صالحة")
         ws.engine_status = payload.engine_status
+
     db.commit()
     db.refresh(ws)
-    return {"workspace": ws}
+    db.refresh(user)
+    response_data = {
+        "saved": True,
+        "message": "تم حفظ بيانات المساحة والإعدادات بنجاح في قاعدة البيانات السحابية",
+        "workspace": serialize_workspace(ws, user),
+        "user": {"id": user.id, "full_name": user.full_name, "email": user.email},
+    }
+    if new_access_token:
+        response_data["access_token"] = new_access_token
+    return response_data
 
 
 # --- 1. Dashboard & Engine Control ---
 @router.get("/workspaces/{workspace_id}/dashboard")
-def get_dashboard(ws: Workspace = Depends(get_owned_workspace), db: Session = Depends(get_db)):
+def get_dashboard(
+    ws: Workspace = Depends(get_owned_workspace),
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
     total_lib = db.query(func.count(ContentItem.id)).filter(ContentItem.workspace_id == ws.id).scalar() or 0
     verified_cnt = (
         db.query(func.count(ContentItem.id))
@@ -402,7 +487,7 @@ def get_dashboard(ws: Workspace = Depends(get_owned_workspace), db: Session = De
 
     settings = get_settings()
     return {
-        "workspace": ws,
+        "workspace": serialize_workspace(ws, user),
         "kpis": {
             "total_library": total_lib,
             "verified_count": verified_cnt,
@@ -704,13 +789,22 @@ def create_card(
 
 
 # --- 5. Social Accounts ---
-@router.get("/workspaces/{workspace_id}/social-accounts")
-def list_social_accounts(ws: Workspace = Depends(get_owned_workspace), db: Session = Depends(get_db)):
-    migrate_legacy_page_bindings(db, ws.id)
-    rows = db.query(SocialAccount).filter(SocialAccount.workspace_id == ws.id).all()
-    result = []
-    for row in rows:
-        is_sim = False
+ARABIC_DIGITS_MAP = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789")
+
+
+def normalize_page_id(raw_page_id: str) -> str:
+    translated = (raw_page_id or "").translate(ARABIC_DIGITS_MAP)
+    return re.sub(r"\s+", "", translated).strip()
+
+
+def normalize_access_token(raw_token: str) -> str:
+    return re.sub(r"\s+", "", raw_token or "").strip()
+
+
+def serialize_social_account(row: SocialAccount, hint_override: Optional[str] = None, is_sim_override: Optional[bool] = None) -> dict:
+    is_sim = bool(is_sim_override) if is_sim_override is not None else False
+    hint = hint_override or ""
+    if not hint:
         try:
             plain = decrypt_social_token(row.encrypted_access_token)
             if plain == "PENDING_REAL_PAGE_TOKEN":
@@ -719,69 +813,115 @@ def list_social_accounts(ws: Workspace = Depends(get_owned_workspace), db: Sessi
                 hint = mask_token_hint(plain)
                 is_sim = plain.startswith(("MOCK_", "TEST_", "DEMO_"))
         except Exception:
-            hint = "••••••••"
-        result.append(
-            {
-                "id": row.id,
-                "workspace_id": row.workspace_id,
-                "platform": row.platform,
-                "page_id": row.page_id,
-                "page_name": row.page_name or REAL_PILOT_PAGE_NAME,
-                "token_hint": hint,
-                "is_simulation": is_sim,
-                "token_expires_at": row.token_expires_at,
-                "connection_status": row.connection_status,
-                "created_at": row.created_at,
-            }
-        )
-    return {"accounts": result}
+            hint = "EAA••••"
+    return {
+        "id": row.id,
+        "workspace_id": row.workspace_id,
+        "platform": row.platform,
+        "page_id": row.page_id,
+        "page_name": row.page_name or REAL_PILOT_PAGE_NAME,
+        "token_hint": hint,
+        "is_simulation": is_sim,
+        "token_expires_at": row.token_expires_at,
+        "connection_status": row.connection_status,
+        "created_at": row.created_at,
+    }
+
+
+@router.get("/workspaces/{workspace_id}/social-accounts")
+@router.get("/workspaces/{workspace_id}/accounts")
+def list_social_accounts(ws: Workspace = Depends(get_owned_workspace), db: Session = Depends(get_db)):
+    migrate_legacy_page_bindings(db, ws.id)
+    rows = (
+        db.query(SocialAccount)
+        .filter(SocialAccount.workspace_id == ws.id)
+        .order_by(desc(SocialAccount.connection_status == "connected"), desc(SocialAccount.created_at))
+        .all()
+    )
+    return {"accounts": [serialize_social_account(row) for row in rows]}
 
 
 @router.post("/workspaces/{workspace_id}/social-accounts", status_code=201)
+@router.post("/workspaces/{workspace_id}/accounts", status_code=201)
+@router.put("/workspaces/{workspace_id}/social-accounts")
+@router.put("/workspaces/{workspace_id}/accounts")
 def connect_social_account(
     payload: SocialConnectRequest,
     ws: Workspace = Depends(get_owned_workspace),
     db: Session = Depends(get_db),
 ):
     migrate_legacy_page_bindings(db, ws.id)
-    clean_token = payload.access_token.strip()
-    clean_page_id = payload.page_id.strip()
-    clean_page_name = payload.page_name.strip() or REAL_PILOT_PAGE_NAME
+    clean_platform = "instagram" if (payload.platform or "").strip().lower() == "instagram" else "facebook"
+    clean_page_id = normalize_page_id(payload.page_id)
+    clean_page_name = (payload.page_name or "").strip() or REAL_PILOT_PAGE_NAME
+    clean_token = normalize_access_token(payload.access_token)
+
+    if not re.fullmatch(r"\d{5,32}", clean_page_id):
+        raise HTTPException(
+            status_code=422,
+            detail="معرّف الصفحة الرقمي (Page ID) يجب أن يتكون من أرقام صحيحة فقط (مثال: 1451526404715614)",
+        )
+    if len(clean_token) < 8:
+        raise HTTPException(
+            status_code=422,
+            detail="يرجى إدخال رمز الوصول الممدد (Extended Page Access Token) الصحيح وغير الفارغ",
+        )
+
     is_sim = clean_token.startswith(("MOCK_", "TEST_", "DEMO_"))
     hint = mask_token_hint(clean_token)
     encrypted = encrypt_social_token(clean_token)
     expires = datetime.now(timezone.utc) + timedelta(days=60)
-    existing = (
-        db.query(SocialAccount)
-        .filter(
-            SocialAccount.workspace_id == ws.id,
-            SocialAccount.platform == payload.platform,
-            SocialAccount.page_id == clean_page_id,
+
+    existing: Optional[SocialAccount] = None
+    if payload.account_id:
+        existing = (
+            db.query(SocialAccount)
+            .filter(SocialAccount.id == payload.account_id, SocialAccount.workspace_id == ws.id)
+            .first()
         )
-        .first()
-    )
+    if not existing:
+        existing = (
+            db.query(SocialAccount)
+            .filter(
+                SocialAccount.workspace_id == ws.id,
+                SocialAccount.platform == clean_platform,
+                SocialAccount.page_id == clean_page_id,
+            )
+            .first()
+        )
+
     if existing:
+        # Avoid unique-constraint collision if editing an account to a page_id that already exists
+        duplicate = (
+            db.query(SocialAccount)
+            .filter(
+                SocialAccount.workspace_id == ws.id,
+                SocialAccount.platform == clean_platform,
+                SocialAccount.page_id == clean_page_id,
+                SocialAccount.id != existing.id,
+            )
+            .first()
+        )
+        if duplicate:
+            existing = duplicate
+
+        existing.platform = clean_platform
+        existing.page_id = clean_page_id
         existing.page_name = clean_page_name
         existing.encrypted_access_token = encrypted
         existing.token_expires_at = expires
         existing.connection_status = "connected"
         db.commit()
+        db.refresh(existing)
         return {
-            "account": {
-                "id": existing.id,
-                "workspace_id": ws.id,
-                "platform": existing.platform,
-                "page_id": existing.page_id,
-                "page_name": existing.page_name,
-                "token_hint": hint,
-                "is_simulation": is_sim,
-                "connection_status": "connected",
-            }
+            "saved": True,
+            "message": "تم ربط وحفظ الصفحة بنجاح في قاعدة البيانات السحابية",
+            "account": serialize_social_account(existing, hint_override=hint, is_sim_override=is_sim),
         }
 
     acc = SocialAccount(
         workspace_id=ws.id,
-        platform=payload.platform,
+        platform=clean_platform,
         page_id=clean_page_id,
         page_name=clean_page_name,
         encrypted_access_token=encrypted,
@@ -793,16 +933,9 @@ def connect_social_account(
     db.refresh(acc)
     migrate_legacy_page_bindings(db, ws.id)
     return {
-        "account": {
-            "id": acc.id,
-            "workspace_id": ws.id,
-            "platform": acc.platform,
-            "page_id": acc.page_id,
-            "page_name": acc.page_name,
-            "token_hint": hint,
-            "is_simulation": is_sim,
-            "connection_status": acc.connection_status,
-        }
+        "saved": True,
+        "message": "تم ربط وحفظ الصفحة بنجاح في قاعدة البيانات السحابية",
+        "account": serialize_social_account(acc, hint_override=hint, is_sim_override=is_sim),
     }
 
 
@@ -919,6 +1052,7 @@ async def test_social_account(
 
 
 @router.delete("/workspaces/{workspace_id}/social-accounts/{account_id}")
+@router.delete("/workspaces/{workspace_id}/accounts/{account_id}")
 def delete_social_account(
     account_id: str,
     ws: Workspace = Depends(get_owned_workspace),

@@ -22,7 +22,9 @@ export interface Workspace {
   id: string;
   owner_user_id: string;
   name: string;
+  deceased_name?: string;
   dedication_note: string;
+  contact_email?: string;
   timezone: string;
   engine_status: EngineStatus;
   daily_post_limit: number;

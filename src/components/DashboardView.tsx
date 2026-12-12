@@ -1,11 +1,23 @@
-import React, { useState } from 'react';
-import { Play, Pause, Square, RotateCcw, RefreshCw } from 'lucide-react';
+import React, { useEffect, useState } from 'react';
+import { Play, Pause, Square, RotateCcw, RefreshCw, Sparkles, Save } from 'lucide-react';
 import { CATEGORY_LABELS, DashboardData } from '../types';
+
+interface WorkspaceSettingsPayload {
+  name: string;
+  deceased_name: string;
+  dedication_note: string;
+  contact_email: string;
+  update_account_email?: boolean;
+  timezone: string;
+  daily_post_limit: number;
+}
 
 interface DashboardViewProps {
   data: DashboardData | null;
   loading: boolean;
+  userEmail: string;
   onEngineAction: (action: 'start' | 'pause' | 'resume' | 'stop' | 'retry_failed') => Promise<void>;
+  onUpdateSettings: (payload: WorkspaceSettingsPayload) => Promise<void>;
   onRefresh: () => Promise<void>;
   onNavigateTab: (tab: string) => void;
 }
@@ -22,14 +34,79 @@ function formatDateTimeAr(iso: string | null): string {
   }
 }
 
+function buildDuaPresets(deceasedName: string, workspaceName: string): Array<{ label: string; text: string }> {
+  const person = deceasedName.trim();
+  const wsTitle = workspaceName.trim() || 'أثر';
+  if (person) {
+    return [
+      {
+        label: 'دعاء شامل للفقيد',
+        text: `صدقة جارية على روح ${person} — اللهم اغفر له وارحمه، وعافه واعف عنه، وأكرم نزله، ووسّع مدخله، واجعل هذا العمل نوراً وأثراً لا ينقطع في ميزان حسناته.`
+      },
+      {
+        label: 'دعاء قصير مؤثر',
+        text: `صدقة جارية عن ${person} رحمه الله — اللهم آنس وحشته وأنِر قبره وتقبّل كل حرف وذكر في صحائف أعماله.`
+      },
+      {
+        label: 'دعاء للوالدين / العائلة',
+        text: `صدقة جارية على روح ${person} — اللهم ارحمهما كما ربّياني صغيراً، واجمعنا بهما في الفردوس الأعلى من غير حساب ولا سابق عذاب.`
+      },
+      {
+        label: 'صيغة مخصصة للبطاقات',
+        text: `${wsTitle} · صدقة جارية على روح ${person} — لا تنسوه من صالح دعائكم.`
+      }
+    ];
+  }
+  return [
+    {
+      label: 'صدقة جارية عامة',
+      text: 'صدقة جارية لوجه الله الكريم — اللهم تقبّل هذا العمل واجعله علماً يُنتفع به وأثراً طيباً لا ينقطع إلى يوم الدين.'
+    },
+    {
+      label: 'دعاء للوالدين والأهل',
+      text: 'صدقة جارية عنّي وعن والديّ وأهلي والمسلمين أجمعين — اللهم اغفر لنا وارحمنا وتقبّل منا صالح الأعمال.'
+    },
+    {
+      label: 'دعاء لفقيد',
+      text: 'صدقة جارية على روح الفقيد — اللهم اغفر له وارحمه وعافه واعف عنه واجعل قبره روضة من رياض الجنة.'
+    },
+    {
+      label: 'صيغة مخصصة للبطاقات',
+      text: `${wsTitle} · اجعل الخير أثراً لا ينقطع — انشرها بنية الصدقة الجارية.`
+    }
+  ];
+}
+
 export const DashboardView: React.FC<DashboardViewProps> = ({
   data,
   loading,
+  userEmail,
   onEngineAction,
+  onUpdateSettings,
   onRefresh,
   onNavigateTab
 }) => {
   const [busyAction, setBusyAction] = useState<string | null>(null);
+  const [wsName, setWsName] = useState('');
+  const [deceasedName, setDeceasedName] = useState('');
+  const [dedicationNote, setDedicationNote] = useState('');
+  const [contactEmail, setContactEmail] = useState('');
+  const [syncAccountEmail, setSyncAccountEmail] = useState(false);
+  const [timezone, setTimezone] = useState('Asia/Aden');
+  const [dailyLimit, setDailyLimit] = useState(6);
+  const [presetIdx, setPresetIdx] = useState(0);
+  const [savingSettings, setSavingSettings] = useState(false);
+  const [settingsFeedback, setSettingsFeedback] = useState<{ ok: boolean; msg: string } | null>(null);
+
+  useEffect(() => {
+    if (!data?.workspace) return;
+    setWsName(data.workspace.name || '');
+    setDeceasedName(data.workspace.deceased_name || '');
+    setDedicationNote(data.workspace.dedication_note || '');
+    setContactEmail(data.workspace.contact_email || userEmail || '');
+    setTimezone(data.workspace.timezone || 'Asia/Aden');
+    setDailyLimit(data.workspace.daily_post_limit || 6);
+  }, [data?.workspace, userEmail]);
 
   async function trigger(action: 'start' | 'pause' | 'resume' | 'stop' | 'retry_failed') {
     setBusyAction(action);
@@ -37,6 +114,42 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       await onEngineAction(action);
     } finally {
       setBusyAction(null);
+    }
+  }
+
+  async function handleSaveSettings(e: React.FormEvent) {
+    e.preventDefault();
+    const cleanName = wsName.trim();
+    const cleanEmail = contactEmail.trim().toLowerCase();
+    if (cleanName.length < 2) {
+      setSettingsFeedback({ ok: false, msg: 'يرجى إدخال اسم المساحة / المنصة (حرفان على الأقل)' });
+      return;
+    }
+    if (cleanEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      setSettingsFeedback({ ok: false, msg: 'يرجى إدخال بريد إلكتروني صحيح الصيغة' });
+      return;
+    }
+
+    setSavingSettings(true);
+    setSettingsFeedback(null);
+    try {
+      await onUpdateSettings({
+        name: cleanName,
+        deceased_name: deceasedName.trim(),
+        dedication_note: dedicationNote.trim(),
+        contact_email: cleanEmail,
+        update_account_email: syncAccountEmail,
+        timezone: timezone || 'Asia/Aden',
+        daily_post_limit: Math.min(50, Math.max(1, Number(dailyLimit) || 6))
+      });
+      setSettingsFeedback({ ok: true, msg: 'تم حفظ بيانات المساحة والإعدادات في قاعدة البيانات السحابية بنجاح' });
+    } catch (err) {
+      setSettingsFeedback({
+        ok: false,
+        msg: err instanceof Error ? err.message : 'تعذر حفظ بيانات المساحة'
+      });
+    } finally {
+      setSavingSettings(false);
     }
   }
 
@@ -96,9 +209,24 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
               <span className={`font-semibold ${engineColor}`}>حالة المحرك: {engineLabel}</span>
             </div>
             <h2 className="text-2xl font-extrabold text-slate-900 font-cairo">{workspace.name}</h2>
+            {workspace.deceased_name && (
+              <div className="inline-flex items-center px-3 py-1 rounded-lg bg-emerald-50 border border-emerald-200 text-xs font-bold text-[#14532d]">
+                إهداء الصدقة الجارية على روح: {workspace.deceased_name}
+              </div>
+            )}
             <p className="text-sm text-slate-600 max-w-3xl leading-relaxed">
-              {workspace.dedication_note || 'صدقة جارية — اللهم اجعلها أثراً طيباً لا ينقطع'}
+              {workspace.dedication_note || 'صدقة جارية — اللهم تقبّل هذا العمل واجعله أثراً طيباً لا ينقطع'}
             </p>
+            <div className="flex flex-wrap items-center gap-3 text-xs text-slate-500">
+              <span>
+                البريد المرتبط:{' '}
+                <strong dir="ltr" className="font-mono-nums text-slate-700">
+                  {workspace.contact_email || userEmail || 'غير محدد'}
+                </strong>
+              </span>
+              <span aria-hidden="true">·</span>
+              <span>الحد اليومي: {workspace.daily_post_limit} منشورات</span>
+            </div>
           </div>
 
           <div className="flex flex-wrap items-center gap-2 shrink-0">
@@ -198,6 +326,152 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             آخر نشر: {formatDateTimeAr(kpis.last_published_at)}
           </p>
         </div>
+      </section>
+
+      {/* White-Label Workspace & Dedication Customization Form */}
+      <section className="bg-white border border-emerald-950/10 rounded-xl p-6">
+        <div className="pb-3 border-b border-slate-100">
+          <h3 className="text-base font-bold text-slate-900">
+            تخصيص بيانات مساحة الصدقة الجارية والفقيد (إعدادات العميل)
+          </h3>
+          <p className="text-xs text-slate-500 mt-1">
+            عدّل اسم المساحة واسم الفقيد وعبارة الإهداء والبريد الإلكتروني والمنطقة الزمنية بحرية دون لمس الكود.
+          </p>
+        </div>
+
+        <form onSubmit={handleSaveSettings} noValidate className="mt-4 space-y-4">
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1">اسم المساحة / المنصة</label>
+              <input
+                type="text"
+                value={wsName}
+                onChange={(e) => setWsName(e.target.value)}
+                placeholder="مثال: أثر طيب | صدقة جارية"
+                className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1">اسم الفقيد / المهدى إليه</label>
+              <input
+                type="text"
+                value={deceasedName}
+                onChange={(e) => setDeceasedName(e.target.value)}
+                placeholder="مثال: المرحوم بإذن الله ... (اختياري)"
+                className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
+              />
+            </div>
+          </div>
+
+          <div>
+            <div className="flex flex-wrap items-center justify-between gap-2 mb-1.5">
+              <label className="block text-xs font-medium text-slate-700">عبارة الإهداء / الدعاء</label>
+              <div className="flex items-center gap-2">
+                <select
+                  value={presetIdx}
+                  onChange={(e) => setPresetIdx(Number(e.target.value))}
+                  className="px-2.5 py-1 text-xs border border-slate-300 rounded-lg bg-white"
+                >
+                  <option value={0}>دعاء شامل للفقيد / الصدقة</option>
+                  <option value={1}>دعاء قصير مؤثر</option>
+                  <option value={2}>دعاء للوالدين والعائلة</option>
+                  <option value={3}>صيغة مخصصة للبطاقات</option>
+                </select>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const list = buildDuaPresets(deceasedName, wsName);
+                    setDedicationNote((list[presetIdx] || list[0]).text);
+                  }}
+                  className="px-3 py-1 text-xs font-semibold bg-slate-100 hover:bg-slate-200 text-slate-800 rounded-lg flex items-center gap-1.5"
+                >
+                  <Sparkles className="w-3.5 h-3.5 text-[#14532d]" />
+                  <span>توليد صيغة دعاء جاهزة</span>
+                </button>
+              </div>
+            </div>
+            <textarea
+              rows={3}
+              value={dedicationNote}
+              onChange={(e) => setDedicationNote(e.target.value)}
+              placeholder="اكتب عبارة الإهداء والدعاء..."
+              className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
+            />
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1">
+                البريد الإلكتروني للحساب / الإشعارات
+              </label>
+              <input
+                type="email"
+                dir="ltr"
+                value={contactEmail}
+                onChange={(e) => setContactEmail(e.target.value)}
+                placeholder="name@example.com"
+                className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg text-left"
+              />
+              <label className="mt-2 inline-flex items-center gap-2 text-xs text-slate-600 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={syncAccountEmail}
+                  onChange={(e) => setSyncAccountEmail(e.target.checked)}
+                  className="rounded border-slate-300"
+                />
+                <span>تحديث بريد تسجيل الدخول للحساب أيضاً</span>
+              </label>
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1">المنطقة الزمنية</label>
+              <select
+                dir="ltr"
+                value={timezone}
+                onChange={(e) => setTimezone(e.target.value)}
+                className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white text-left"
+              >
+                {['Asia/Aden', 'Asia/Riyadh', 'Asia/Dubai', 'Asia/Kuwait', 'Africa/Cairo', 'UTC'].map((tz) => (
+                  <option key={tz} value={tz}>
+                    {tz}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1">الحد اليومي للنشر</label>
+              <input
+                type="number"
+                dir="ltr"
+                min={1}
+                max={50}
+                value={dailyLimit}
+                onChange={(e) => setDailyLimit(Number(e.target.value))}
+                className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg font-mono-nums text-left"
+              />
+            </div>
+          </div>
+
+          {settingsFeedback && (
+            <div
+              className={`px-3 py-2 rounded-lg text-xs font-semibold border ${
+                settingsFeedback.ok
+                  ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                  : 'bg-red-50 border-red-200 text-red-800'
+              }`}
+            >
+              {settingsFeedback.msg}
+            </div>
+          )}
+
+          <button
+            type="submit"
+            disabled={savingSettings}
+            className="w-full sm:w-auto px-5 py-2.5 text-xs font-semibold bg-[#14532d] hover:bg-[#114525] disabled:opacity-60 text-white rounded-lg inline-flex items-center justify-center gap-2"
+          >
+            <Save className="w-3.5 h-3.5" />
+            <span>{savingSettings ? 'جاري حفظ التعديلات...' : 'حفظ بيانات المساحة والإعدادات'}</span>
+          </button>
+        </form>
       </section>
 
       {/* System Health + Category Summary */}
