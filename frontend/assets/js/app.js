@@ -343,7 +343,7 @@
     const wrap = el('div', 'form-stack');
 
     // 1. Hero Workspace Summary & Engine Controls
-    const hero = el('section', 'card form-stack');
+    const hero = el('section', 'card card-emerald form-stack');
     const engineStatus = wsData.engine_status || 'running';
     const modeNote = isLive ? 'متصل بالخادم السحابي' : 'وضع العرض المحلي';
 
@@ -466,7 +466,7 @@
       ['المنشورات المنشورة', data.kpis.published_count],
       ['النشر اليوم / الحد', (data.kpis.published_today ?? 0) + ' / ' + (wsData.daily_post_limit || 6)]
     ].forEach(([label, val]) => {
-      const box = el('div', 'card');
+      const box = el('div', 'card card-kpi');
       box.appendChild(el('div', 'meta-text', label));
       box.appendChild(el('div', 'kpi-value', val));
       kpiGrid.appendChild(box);
@@ -474,8 +474,11 @@
     wrap.appendChild(kpiGrid);
 
     // 3. White-Label Workspace & Dedication Customization Form
-    const settingsCard = el('section', 'card form-stack');
-    settingsCard.appendChild(el('h3', '', 'تخصيص بيانات مساحة الصدقة الجارية والفقيد (إعدادات العميل)'));
+    const settingsCard = el('section', 'card card-gold form-stack');
+    const settingsHead = el('div', 'card-header-row');
+    settingsHead.appendChild(el('h3', '', 'تخصيص بيانات مساحة الصدقة الجارية والفقيد (إعدادات العميل)'));
+    settingsHead.appendChild(el('span', 'card-badge is-gold', 'هوية قابلة للتخصيص'));
+    settingsCard.appendChild(settingsHead);
     settingsCard.appendChild(
       el(
         'p',
@@ -765,7 +768,7 @@
     }
 
     const wrap = el('div', 'form-stack');
-    const formCard = el('form', 'card form-stack');
+    const formCard = el('form', 'card card-emerald form-stack');
     formCard.appendChild(el('h3', '', 'إضافة نص إيماني جديد للمكتبة'));
     const titleInput = el('input', 'input');
     titleInput.placeholder = 'العنوان';
@@ -818,16 +821,33 @@
 
     (res.items || []).forEach((item) => {
       const card = el('article', 'card form-stack');
-      card.appendChild(
+      const itemHead = el('div', 'card-header-row');
+      itemHead.appendChild(
         el(
           'div',
           'meta-text',
           (CATEGORY_LABELS[item.category] || item.category) +
-            ' · ' +
-            (STATUS_LABELS[item.verification_status] || item.verification_status) +
             (item.source_reference ? ' · ' + item.source_reference : '')
         )
       );
+      const statusBadgeClass =
+        item.verification_status === 'verified'
+          ? 'mode-real'
+          : item.verification_status === 'rejected'
+            ? 'card-badge'
+            : 'mode-mock';
+      const statusBadge = el(
+        'span',
+        statusBadgeClass,
+        STATUS_LABELS[item.verification_status] || item.verification_status
+      );
+      if (item.verification_status === 'rejected') {
+        statusBadge.style.background = '#fef2f2';
+        statusBadge.style.borderColor = '#fca5a5';
+        statusBadge.style.color = '#b91c1c';
+      }
+      itemHead.appendChild(statusBadge);
+      card.appendChild(itemHead);
       card.appendChild(el('h4', '', item.title));
       card.appendChild(el('p', 'naskh', item.body_text));
       wrap.appendChild(card);
@@ -848,8 +868,11 @@
     }
 
     const pending = (res.items || []).filter((i) => i.verification_status === 'needs_review');
-    const card = el('section', 'card form-stack');
-    card.appendChild(el('h3', '', 'طابور المراجعة الشرعية (ATHAR VERIFY)'));
+    const card = el('section', 'card card-gold form-stack');
+    const verifierHead = el('div', 'card-header-row');
+    verifierHead.appendChild(el('h3', '', 'طابور المراجعة الشرعية (ATHAR VERIFY)'));
+    verifierHead.appendChild(el('span', 'card-badge is-gold', 'تدقيق بشري إلزامي'));
+    card.appendChild(verifierHead);
     if (pending.length === 0) {
       card.appendChild(el('p', 'meta-text', 'لا توجد عناصر بانتظار المراجعة حالياً.'));
     } else {
@@ -927,7 +950,7 @@
     const verified = (res.items || []).filter((i) => i.verification_status === 'verified');
     const grid = el('div', 'split-grid');
 
-    const ctrl = el('div', 'card form-stack');
+    const ctrl = el('div', 'card card-emerald form-stack');
     ctrl.appendChild(el('h3', '', 'مصمم البطاقات الدعوية'));
     const selectItem = el('select', 'select');
     verified.forEach((v) => {
@@ -958,7 +981,7 @@
     const dlBtn = el('button', 'btn btn-primary', 'تنزيل PNG');
     ctrl.append(selectItem, selectTemplate, footerInput, dlBtn);
 
-    const previewCard = el('div', 'card');
+    const previewCard = el('div', 'card card-gold form-stack');
     const canvas = el('canvas', 'card-preview');
     previewCard.appendChild(canvas);
 
@@ -1092,7 +1115,7 @@
     const wrap = el('div', 'form-stack');
 
     // 0. Engine & Timezone Status Bar
-    const engineCard = el('section', 'card form-stack');
+    const engineCard = el('section', 'card card-emerald form-stack');
     const engineBar = el('div', 'engine-bar');
     const engineInfo = el('div', 'form-stack');
     engineInfo.style.gap = '4px';
@@ -1235,7 +1258,7 @@
     const topGrid = el('div', 'split-grid');
 
     // --- 1A. Connect / Edit Real Page Form ---
-    const formCard = el('section', 'card form-stack');
+    const formCard = el('section', 'card card-emerald form-stack');
     const formHead = el('div', 'modal-head');
     formHead.style.marginBottom = '0';
     const formTitle = el(
@@ -1384,7 +1407,7 @@
     }
 
     // --- 1B. Direct Live Test Post Panel ---
-    const testCard = el('section', 'card form-stack');
+    const testCard = el('section', 'card card-gold form-stack');
     testCard.appendChild(el('h3', '', 'اختبار منشور تجريبي مباشر'));
     testCard.appendChild(
       el(
@@ -1566,7 +1589,7 @@
     wrap.appendChild(topGrid);
 
     // 2. Connected Pages List (updated in-place without rebuilding connectForm)
-    const accCard = el('section', 'card form-stack');
+    const accCard = el('section', 'card card-emerald form-stack');
     accCard.id = 'connected-pages-section';
 
     function renderConnectedPagesSection() {
@@ -1883,7 +1906,7 @@
     });
 
     // 3. Create / Update Automated Schedule Form (Verified Content Only)
-    const schedFormCard = el('section', 'card form-stack');
+    const schedFormCard = el('section', 'card card-gold form-stack');
     const schedFormHead = el('div', 'modal-head');
     schedFormHead.style.marginBottom = '0';
     schedFormHead.appendChild(
@@ -2111,7 +2134,7 @@
     wrap.appendChild(schedFormCard);
 
     // 4. Automated Publish Queue Table
-    const schedCard = el('section', 'card form-stack');
+    const schedCard = el('section', 'card card-emerald form-stack');
     schedCard.appendChild(el('h3', '', 'طابور النشر الآلي (' + schedules.length + ')'));
     if (schedules.length === 0) {
       schedCard.appendChild(el('p', 'meta-text', 'لا توجد مهام مجدولة حالياً.'));
@@ -2229,22 +2252,41 @@
       return;
     }
 
-    const card = el('section', 'card form-stack');
-    card.appendChild(el('h3', '', 'سجل عمليات النشر'));
+    const card = el('section', 'card card-emerald form-stack');
+    const logHead = el('div', 'card-header-row');
+    logHead.appendChild(el('h3', '', 'سجل عمليات النشر'));
+    logHead.appendChild(el('span', 'card-badge', ((res.logs || []).length) + ' عملية مسجلة'));
+    card.appendChild(logHead);
+
+    const tblWrap = el('div', 'table-wrap');
     const tbl = el('table', 'table');
+    const thead = el('thead');
+    const hrow = el('tr');
+    ['التاريخ والوقت', 'الصفحة', 'الحالة', 'معرّف المنشور / التفاصيل'].forEach((h) => hrow.appendChild(el('th', '', h)));
+    thead.appendChild(hrow);
+    tbl.appendChild(thead);
+
     const tbody = el('tbody');
     (res.logs || []).forEach((l) => {
       const tr = el('tr');
+      const rawStatus = String(l.status || '').toLowerCase();
+      const statusClass =
+        rawStatus === 'published' || rawStatus === 'success' || rawStatus === 'نجاح'
+          ? 'sched-status-published'
+          : rawStatus === 'failed' || rawStatus === 'error' || rawStatus === 'فشل'
+            ? 'sched-status-failed'
+            : 'sched-status-pending';
       tr.append(
-        el('td', '', l.published_at),
+        el('td', 'mono', l.published_at || '—'),
         el('td', '', l.page_name || '—'),
-        el('td', '', l.status),
-        el('td', '', l.platform_post_id || l.error_message || '—')
+        el('td', statusClass, l.status || '—'),
+        el('td', 'mono', l.platform_post_id || l.error_message || '—')
       );
       tbody.appendChild(tr);
     });
     tbl.appendChild(tbody);
-    card.appendChild(tbl);
+    tblWrap.appendChild(tbl);
+    card.appendChild(tblWrap);
     viewport.replaceChildren(card);
   }
 
