@@ -2248,13 +2248,563 @@
     viewport.replaceChildren(card);
   }
 
+  function navigateToTab(tabId) {
+    if (!VALID_TABS.has(tabId)) return;
+    activeTab = tabId;
+    sessionStorage.setItem('athar_active_tab', activeTab);
+    document.querySelectorAll('.nav-btn').forEach((b) => {
+      b.classList.toggle('active', b.dataset.tab === activeTab);
+    });
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+    renderActiveTab();
+  }
+
+  async function copyTextToClipboard(text, btnEl, label) {
+    const clean = String(text || '').trim();
+    if (!clean) return;
+    let copied = false;
+    try {
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        await navigator.clipboard.writeText(clean);
+        copied = true;
+      }
+    } catch {
+      copied = false;
+    }
+    if (!copied) {
+      const ta = document.createElement('textarea');
+      ta.value = clean;
+      ta.setAttribute('readonly', 'true');
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      try {
+        copied = document.execCommand('copy');
+      } catch {
+        copied = false;
+      }
+      ta.remove();
+    }
+    if (copied) {
+      if (btnEl) {
+        const orig = btnEl.textContent;
+        btnEl.textContent = 'تم النسخ ✓';
+        setTimeout(() => {
+          btnEl.textContent = orig;
+        }, 1800);
+      }
+      showToast('تم نسخ ' + (label || 'النص') + ' بنجاح');
+    } else {
+      showToast('تعذر النسخ التلقائي — يمكنك التظليل والنسخ يدوياً', true);
+    }
+  }
+
+  function safeExternalUrl(rawUrl) {
+    const val = String(rawUrl || '').trim();
+    if (/^(https?:\/\/|mailto:|tel:)/i.test(val)) return val;
+    return 'https://wa.me/967717763050';
+  }
+
+  const guideOpenState = {
+    'guide-sec-1': true,
+    'guide-sec-2': true,
+    'guide-sec-3': false,
+    'guide-sec-4': false,
+    'guide-sec-5': false
+  };
+
   function renderGuide() {
-    const card = el('section', 'card form-stack');
-    card.appendChild(el('h2', '', 'دليل الاستخدام السريع — منصة أثر'));
-    card.appendChild(el('p', 'meta-text', '1. أدخل رابط الخادم في القائمة الجانبية واضغط حفظ الاتصال للربط مع خادم FastAPI.'));
-    card.appendChild(el('p', 'meta-text', '2. أضف النصوص الشرعية وراجع المعلّق منها عبر المدقق الشرعي ATHAR VERIFY.'));
-    card.appendChild(el('p', 'meta-text', '3. صمم البطاقات الدعوية واربط صفحة فيسبوك عبر Meta Page Access Token المشفر على الخادم.'));
-    viewport.replaceChildren(card);
+    const wrap = el('div', 'guide-wrap');
+    const currentApiBase = window.AtharApi.getApiBase() || window.AtharApi.DEFAULT_API_BASE;
+    const currentPageUrl = window.location.href.split('#')[0];
+    let licenseCfg = window.AtharApi.getGuideLicenseConfig();
+
+    function buildCopyRow(label, value, isLtr) {
+      const box = el('div', 'guide-copy-row');
+      const meta = el('div', 'guide-copy-meta');
+      meta.appendChild(el('span', 'guide-copy-label', label));
+      const valEl = el('code', 'guide-code-val' + (isLtr ? ' ltr mono' : ''), value);
+      meta.appendChild(valEl);
+
+      const copyBtn = el('button', 'btn btn-secondary btn-sm', 'نسخ');
+      copyBtn.type = 'button';
+      copyBtn.addEventListener('click', () => copyTextToClipboard(value, copyBtn, label));
+      box.append(meta, copyBtn);
+      return box;
+    }
+
+    function buildStepItem(titleBold, restText) {
+      const li = document.createElement('li');
+      const strong = document.createElement('strong');
+      strong.textContent = titleBold + ' ';
+      li.appendChild(strong);
+      li.appendChild(document.createTextNode(restText));
+      return li;
+    }
+
+    const sectionControllers = [];
+
+    function buildCollapsibleSection(id, stepNum, title, subtitle, buildBody) {
+      const sec = el('section', 'guide-section');
+      sec.id = id;
+
+      const toggleBtn = el('button', 'guide-section-toggle');
+      toggleBtn.type = 'button';
+
+      const titleWrap = el('div', 'guide-section-title-wrap');
+      titleWrap.appendChild(el('span', 'guide-step-badge', stepNum));
+      const titleTexts = el('div', '');
+      titleTexts.appendChild(el('h3', 'guide-section-title', title));
+      titleTexts.appendChild(el('p', 'guide-section-sub', subtitle));
+      titleWrap.appendChild(titleTexts);
+
+      const chevron = el('span', 'guide-chevron', '');
+      toggleBtn.append(titleWrap, chevron);
+
+      const body = el('div', 'guide-section-body');
+      buildBody(body);
+
+      function syncOpenState() {
+        const isOpen = Boolean(guideOpenState[id]);
+        toggleBtn.setAttribute('aria-expanded', String(isOpen));
+        body.classList.toggle('hidden', !isOpen);
+        chevron.textContent = isOpen ? 'طي القسم ▲' : 'عرض التفاصيل ▼';
+      }
+
+      toggleBtn.addEventListener('click', () => {
+        guideOpenState[id] = !guideOpenState[id];
+        syncOpenState();
+      });
+
+      syncOpenState();
+      sectionControllers.push({ id, sec, syncOpenState });
+      sec.append(toggleBtn, body);
+      return sec;
+    }
+
+    // 0. Hero + Quick Navigation Bar
+    const hero = el('section', 'card form-stack guide-hero');
+    const heroHead = el('div', 'guide-hero-head');
+    const heroTitleBlock = el('div', 'form-stack');
+    heroTitleBlock.style.gap = '4px';
+    heroTitleBlock.appendChild(el('h2', '', 'دليل التشغيل الشامل للعملاء — منصة أثر (ATHAR AI)'));
+    heroTitleBlock.appendChild(
+      el(
+        'p',
+        'meta-text',
+        'دليل عملي خطوة بخطوة لتجهيز صفحة فيسبوك، استخراج الرمز الممدد، تخصيص مساحة الصدقة الجارية، وتشغيل النشر الآلي اليومي.'
+      )
+    );
+
+    const toolbar = el('div', 'btn-row');
+    const expandAllBtn = el('button', 'btn btn-secondary btn-sm', 'فتح كل الأقسام');
+    expandAllBtn.type = 'button';
+    expandAllBtn.addEventListener('click', () => {
+      sectionControllers.forEach((c) => {
+        guideOpenState[c.id] = true;
+        c.syncOpenState();
+      });
+    });
+
+    const collapseAllBtn = el('button', 'btn btn-secondary btn-sm', 'طي كل الأقسام');
+    collapseAllBtn.type = 'button';
+    collapseAllBtn.addEventListener('click', () => {
+      sectionControllers.forEach((c) => {
+        guideOpenState[c.id] = false;
+        c.syncOpenState();
+      });
+    });
+    toolbar.append(expandAllBtn, collapseAllBtn);
+    heroHead.append(heroTitleBlock, toolbar);
+
+    const toc = el('nav', 'guide-toc');
+    toc.setAttribute('aria-label', 'التنقل السريع في الدليل');
+    [
+      ['guide-sec-1', '1. الاستلام والبدء وطلب نسخة'],
+      ['guide-sec-2', '2. تجهيز صفحة فيسبوك'],
+      ['guide-sec-3', '3. استخراج وتمديد الرمز'],
+      ['guide-sec-4', '4. إدخال البيانات وحفظها'],
+      ['guide-sec-5', '5. اختبار وتشغيل النشر الآلي']
+    ].forEach(([targetId, label]) => {
+      const tocBtn = el('button', 'guide-toc-btn', label);
+      tocBtn.type = 'button';
+      tocBtn.addEventListener('click', () => {
+        guideOpenState[targetId] = true;
+        const ctrl = sectionControllers.find((c) => c.id === targetId);
+        if (ctrl) {
+          ctrl.syncOpenState();
+          ctrl.sec.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        }
+      });
+      toc.appendChild(tocBtn);
+    });
+
+    hero.append(heroHead, toc);
+    wrap.appendChild(hero);
+
+    // 1. Receiving the System, Getting Started & Order/License Card
+    wrap.appendChild(
+      buildCollapsibleSection(
+        'guide-sec-1',
+        '01',
+        'الحصول على نسخة النظام والبدء بعد الاستلام',
+        'خطوات الدخول إلى المنصة، ربط الخادم السحابي، وطلب نسخة أو ترخيص جديد',
+        (body) => {
+          const steps = el('ol', 'guide-steps-list');
+          steps.append(
+            buildStepItem(
+              'استلام ملفات وروابط المنصة:',
+              'بعد استلام نسختك، ستتوفر لديك الواجهة الأمامية للمنصة (frontend) ورابط الخادم السحابي (FastAPI) الذي يعالج المصادقة وتشفير الرموز وجدولة النشر.'
+            ),
+            buildStepItem(
+              'التحقق من رابط الخادم في القائمة الجانبية:',
+              'تأكد من وجود رابط الخادم في خانة «رابط الخادم (API URL)» واضغط «حفظ الاتصال» ليظهر إشعار نجاح الاتصال.'
+            ),
+            buildStepItem(
+              'تسجيل الدخول أو إنشاء حساب العميل:',
+              'اضغط زر «تسجيل الدخول» الأخضر في الشريط العلوي، وأدخل بريدك الإلكتروني وكلمة المرور (أو اختر «حساب جديد» لتوليد مساحة صدقة جارية مستقلة ومعزولة لك).'
+            ),
+            buildStepItem(
+              'التبديل بين الوضع السحابي والمحلي:',
+              'تظهر عبارة «متصل بالخادم السحابي» باللون الأخضر بمجرد تسجيل الدخول بنجاح، وتُحفظ إعداداتك في قاعدة البيانات السحابية بشكل دائم.'
+            )
+          );
+          body.appendChild(steps);
+
+          const copyGrid = el('div', 'guide-copy-grid');
+          copyGrid.append(
+            buildCopyRow('رابط الخادم السحابي الافتراضي (API URL)', currentApiBase, true),
+            buildCopyRow('رابط الواجهة الحالي', currentPageUrl, true)
+          );
+          body.appendChild(copyGrid);
+
+          // Customizable Order / License Card
+          const licenseCard = el('div', 'guide-license-box');
+          const licHead = el('div', 'hero-top-row');
+          const licTitle = el('h4', '', 'الحصول على نسخة من النظام أو طلب ترخيص تشغيل');
+          licTitle.style.margin = '0';
+          licTitle.style.color = 'var(--emerald)';
+          const toggleEditLicBtn = el('button', 'btn btn-secondary btn-sm', 'تخصيص بيانات الطلب والتواصل');
+          toggleEditLicBtn.type = 'button';
+          licHead.append(licTitle, toggleEditLicBtn);
+
+          const licNoteEl = el('p', 'meta-text', '');
+          licNoteEl.style.margin = '0';
+          licNoteEl.style.color = 'var(--text-main)';
+          licNoteEl.style.fontSize = '0.86rem';
+
+          const licInfoGrid = el('div', 'guide-copy-grid');
+          const licActions = el('div', 'guide-license-actions');
+          const licEditForm = el('form', 'form-stack hidden');
+          licEditForm.style.paddingTop = '10px';
+          licEditForm.style.borderTop = '1px dashed var(--border-hairline)';
+
+          function renderLicenseBoxContent() {
+            licNoteEl.textContent = licenseCfg.license_note;
+            licInfoGrid.replaceChildren(
+              buildCopyRow('الجهة / المطوّر المعتمد', licenseCfg.provider_name, false),
+              buildCopyRow('رقم التواصل / واتساب الطلبات', licenseCfg.phone, true)
+            );
+            if (licenseCfg.email) {
+              licInfoGrid.appendChild(buildCopyRow('البريد الإلكتروني للطلبات', licenseCfg.email, true));
+            }
+            licInfoGrid.appendChild(buildCopyRow('رابط طلب نسخة / ترخيص جديد', licenseCfg.order_url, true));
+
+            licActions.replaceChildren();
+            const orderLink = el('a', 'btn btn-primary btn-sm guide-link-btn', 'طلب نسخة أو ترخيص جديد الآن');
+            orderLink.href = safeExternalUrl(licenseCfg.order_url);
+            orderLink.target = '_blank';
+            orderLink.rel = 'noopener noreferrer';
+
+            const callLink = el('a', 'btn btn-amber btn-sm guide-link-btn', 'اتصال مباشر (' + licenseCfg.phone + ')');
+            callLink.href = 'tel:' + String(licenseCfg.phone || '').replace(/[^\d+]/g, '');
+
+            licActions.append(orderLink, callLink);
+          }
+
+          renderLicenseBoxContent();
+
+          const licEditRow1 = el('div', 'field-grid-2');
+          const provIn = el('input', 'input');
+          provIn.value = licenseCfg.provider_name;
+          provIn.placeholder = 'اسم المزود / المطور';
+          const phoneIn = el('input', 'input ltr mono');
+          phoneIn.value = licenseCfg.phone;
+          phoneIn.placeholder = '00967717763050';
+          licEditRow1.append(provIn, phoneIn);
+
+          const licEditRow2 = el('div', 'field-grid-2');
+          const orderUrlIn = el('input', 'input ltr');
+          orderUrlIn.type = 'url';
+          orderUrlIn.value = licenseCfg.order_url;
+          orderUrlIn.placeholder = 'https://wa.me/967717763050 أو رابط متجرك';
+          const licEmailIn = el('input', 'input ltr');
+          licEmailIn.type = 'email';
+          licEmailIn.value = licenseCfg.email || '';
+          licEmailIn.placeholder = 'sales@example.com (اختياري)';
+          licEditRow2.append(orderUrlIn, licEmailIn);
+
+          const licNoteIn = el('textarea', 'textarea');
+          licNoteIn.rows = 2;
+          licNoteIn.value = licenseCfg.license_note;
+          licNoteIn.placeholder = 'وصف بطاقة الحصول على نسخة أو الترخيص...';
+
+          const licEditBtns = el('div', 'btn-row');
+          const saveLicBtn = el('button', 'btn btn-primary btn-sm', 'حفظ بيانات الطلب');
+          saveLicBtn.type = 'submit';
+          const resetLicBtn = el('button', 'btn btn-secondary btn-sm', 'استعادة الافتراضي');
+          resetLicBtn.type = 'button';
+          licEditBtns.append(saveLicBtn, resetLicBtn);
+
+          licEditForm.append(
+            el('label', 'field-label', 'اسم المزود ورقم التواصل'),
+            licEditRow1,
+            el('label', 'field-label', 'رابط طلب النسخة / الترخيص والبريد الإلكتروني'),
+            licEditRow2,
+            el('label', 'field-label', 'رسالة بطاقة الطلب'),
+            licNoteIn,
+            licEditBtns
+          );
+
+          toggleEditLicBtn.addEventListener('click', () => {
+            licEditForm.classList.toggle('hidden');
+          });
+
+          licEditForm.addEventListener('submit', (e) => {
+            e.preventDefault();
+            if (licEmailIn.value.trim() && !window.AtharApi.isValidEmail(licEmailIn.value)) {
+              showToast('صيغة البريد الإلكتروني غير صحيحة', true);
+              return;
+            }
+            licenseCfg = window.AtharApi.saveGuideLicenseConfig({
+              provider_name: provIn.value,
+              phone: phoneIn.value,
+              email: licEmailIn.value,
+              order_url: orderUrlIn.value,
+              license_note: licNoteIn.value
+            });
+            renderLicenseBoxContent();
+            licEditForm.classList.add('hidden');
+            showToast('تم حفظ وتخصيص بطاقة طلب النسخة والترخيص بنجاح');
+          });
+
+          resetLicBtn.addEventListener('click', () => {
+            licenseCfg = window.AtharApi.resetGuideLicenseConfig();
+            provIn.value = licenseCfg.provider_name;
+            phoneIn.value = licenseCfg.phone;
+            licEmailIn.value = licenseCfg.email || '';
+            orderUrlIn.value = licenseCfg.order_url;
+            licNoteIn.value = licenseCfg.license_note;
+            renderLicenseBoxContent();
+            showToast('تمت استعادة بيانات الطلب الافتراضية');
+          });
+
+          licenseCard.append(licHead, licNoteEl, licInfoGrid, licActions, licEditForm);
+          body.appendChild(licenseCard);
+        }
+      )
+    );
+
+    // 2. Creating & Preparing Facebook Public Page & Linking to أثر طيب - لا ينقطع
+    wrap.appendChild(
+      buildCollapsibleSection(
+        'guide-sec-2',
+        '02',
+        'إنشاء صفحة عامة على فيسبوك وتجهيزها وربطها بصفحة «أثر طيب - لا ينقطع»',
+        'تجهيز الهوية البصرية، ضبط الصلاحيات، ومواءمة الصفحة المرجعية أو صفحة العميل الخاصة',
+        (body) => {
+          const steps = el('ol', 'guide-steps-list');
+          steps.append(
+            buildStepItem(
+              'إنشاء صفحة عامة جديدة:',
+              'من حسابك الشخصي على فيسبوك افتح قائمة «الصفحات (Pages)» ثم اضغط «إنشاء صفحة جديدة (Create New Page)»، واختر اسم الصفحة (مثال: «أثر طيب - لا ينقطع» أو اسم الصدقة الجارية الخاصة بالفقيد).'
+            ),
+            buildStepItem(
+              'اختيار الفئة والنبذة التعريفية:',
+              'اختر فئة مناسبة مثل «منظمة دينية» أو «عمل خيري / مجتمع»، وأضف في النبذة عبارة الإهداء والصدقة الجارية.'
+            ),
+            buildStepItem(
+              'رفع صورة الملف الشخصي والغلاف:',
+              'ارفع صورة ملف شخصي مربعة (1:1 بأبعاد 512×512 بكسل على الأقل) تحمل شعاراً هادئاً، وصورة غلاف (820×312 بكسل) بهوية خضراء وبيضاء متناسقة مع البطاقات الدعوية.'
+            ),
+            buildStepItem(
+              'الربط بصفحة «أثر طيب - لا ينقطع» أو صفحتك المستقلة:',
+              'عند العمل على الصفحة التجريبية/الرسمية «أثر طيب - لا ينقطع»، يُعتمد المعرّف المرجعي 1451526404715614. وإذا أردت النشر على صفحتك الجديدة الخاصة، استخرج معرّف صفحتك الرقمي الخاص واستبدله في حقل المعرّف داخل تبويب «الصفحات والجدولة».'
+            ),
+            buildStepItem(
+              'التحقق من صلاحيات المسؤول للنشر التلقائي:',
+              'تأكد من أن الصفحة منشورة (Published) وليست مسودة مخفية، وأن حسابك في فيسبوك يمتلك صلاحية «التحكم الكامل (Full Control)» ضمن إعدادات «الوصول إلى الصفحة (Page Access)» في Meta Business Suite حتى يسمح فيسبوك لـ Graph API بالنشر الآلي.'
+            )
+          );
+          body.appendChild(steps);
+
+          const copyGrid = el('div', 'guide-copy-grid');
+          copyGrid.append(
+            buildCopyRow('المعرّف المرجعي لصفحة «أثر طيب - لا ينقطع»', window.AtharApi.REAL_PILOT_PAGE_ID, true),
+            buildCopyRow('اسم الصفحة المرجعي الافتراضي', window.AtharApi.REAL_PILOT_PAGE_NAME, false)
+          );
+          body.appendChild(copyGrid);
+        }
+      )
+    );
+
+    // 3. Extracting Page ID & Extending Page Access Token
+    wrap.appendChild(
+      buildCollapsibleSection(
+        'guide-sec-3',
+        '03',
+        'استخراج وتمديد معرّف الصفحة (Page ID) والرمز الممدد (Extended Page Access Token)',
+        'الحصول على المعرّف الرقمي الصحيح وتوليد رمز وصول طويل الأمد لا ينقطع',
+        (body) => {
+          const steps = el('ol', 'guide-steps-list');
+          steps.append(
+            buildStepItem(
+              'استخراج معرّف الصفحة الرقمي (Page ID):',
+              'افتح صفحتك على فيسبوك -> انتقل إلى «حول (About)» -> «شفافية الصفحة (Page Transparency)» وانسخ الرقم الظاهر تحت «معرّف الصفحة (Page ID)». تأكد أن المعرّف أرقام إنجليزية متصلة فقط دون مسافات (مثال: 1451526404715614).'
+            ),
+            buildStepItem(
+              'إنشاء تطبيق في Meta Developers:',
+              'ادخل إلى developers.facebook.com -> «My Apps» -> «Create App»، واختر نوع التطبيق «Business»، ثم أضف منتج «Facebook Login for Business» أو استخدم أداة Graph API Explorer.'
+            ),
+            buildStepItem(
+              'توليد رمز الوصول ومنح صلاحيات النشر:',
+              'في أداة Graph API Explorer اختر تطبيقك، ثم أضف الصلاحيات الثلاث اللازمة: pages_manage_posts و pages_read_engagement و pages_show_list، ثم اضغط «Generate Access Token» ووافق على ربط الصفحة المطلوبة.'
+            ),
+            buildStepItem(
+              'تمديد الرمز عبر Access Token Debugger:',
+              'انسخ الرمز الأولي، وافتح أداة Access Token Debugger، والصق الرمز واضغط «Debug»، ثم انزل للأسفل واضغط زر «Extend Access Token» للحصول على User Token ممدد (60 يوماً).'
+            ),
+            buildStepItem(
+              'استخراج رمز الصفحة الدائم (Extended Page Access Token):',
+              'ارجع إلى Graph API Explorer والصق الرمز الممدد في خانة Access Token، ثم نفّذ الاستعلام GET /me/accounts?fields=id,name,access_token. انسخ قيمة access_token الخاصة بصفحتك (تبدأ عادةً بـ EAA...) وتحقق في Debugger أن حقل Expires يظهر «Never».'
+            )
+          );
+          body.appendChild(steps);
+
+          const copyGrid = el('div', 'guide-copy-grid');
+          copyGrid.append(
+            buildCopyRow('بوابة مطوري ميتا (Meta Developers)', 'https://developers.facebook.com/tools/explorer/', true),
+            buildCopyRow('أداة تمديد الرمز (Token Debugger)', 'https://developers.facebook.com/tools/debug/accesstoken/', true),
+            buildCopyRow('الصلاحيات المطلوبة', 'pages_manage_posts,pages_read_engagement,pages_show_list', true),
+            buildCopyRow('استعلام استخراج رمز الصفحة الدائم', 'me/accounts?fields=id,name,access_token', true)
+          );
+          body.appendChild(copyGrid);
+
+          const warn = el(
+            'div',
+            'guide-callout is-warn',
+            'تنبيه أمان مهم: لا تنسخ أي رمز يبدأ بـ MOCK_ عند النشر الفعلي؛ الرمز الحقيقي يبدأ بـ EAA ويتجاوز 120 حرفاً. يقوم الخادم السحابي بتشفير الرمز وحفظه بأمان ولا يعرضه كاملاً في المتصفح.'
+          );
+          body.appendChild(warn);
+        }
+      )
+    );
+
+    // 4. Entering & Saving Workspace & Page Data in ATHAR AI
+    wrap.appendChild(
+      buildCollapsibleSection(
+        'guide-sec-4',
+        '04',
+        'إدخال البيانات في النظام وحفظها وتأكيد ثبات الربط',
+        'تخصيص بيانات الفقيد والبريد الإلكتروني وحفظ معرّف الصفحة والرمز الممدد في قاعدة البيانات',
+        (body) => {
+          const steps = el('ol', 'guide-steps-list');
+          steps.append(
+            buildStepItem(
+              'تخصيص بيانات المساحة والفقيد في «لوحة التحكم»:',
+              'ادخل إلى تبويب «لوحة التحكم»، وفي نموذج «تخصيص بيانات مساحة الصدقة الجارية والفقيد» أدخل: اسم المساحة، اسم الفقيد / المهدى إليه، وعبارة الإهداء أو الدعاء (أو اضغط «توليد صيغة دعاء جاهزة»).'
+            ),
+            buildStepItem(
+              'ضبط البريد والمنطقة الزمنية والحد اليومي:',
+              'أدخل البريد الإلكتروني الصحيح للإشعارات والتواصل (ويمكنك تفعيل خيار «تحديث بريد تسجيل الدخول للحساب أيضاً» عند الحاجة)، واختر المنطقة الزمنية (مثل Asia/Aden) والحد اليومي للمنشورات (مثل 6)، ثم اضغط «حفظ بيانات المساحة والإعدادات».'
+            ),
+            buildStepItem(
+              'إدخال معرّف الصفحة والرمز الممدد في «الصفحات والجدولة»:',
+              'انتقل إلى تبويب «الصفحات والجدولة»، وفي بطاقة «ربط وحفظ صفحة فيسبوك (Meta)» أدخل معرّف الصفحة الرقمي (مثل 1451526404715614)، واسم الصفحة، ثم الصق الرمز الممدد (EAA...) في حقل رمز الوصول.'
+            ),
+            buildStepItem(
+              'حفظ الربط والتأكد من ثباته في الخادم:',
+              'اضغط «ربط وحفظ الصفحة». يجب أن تظهر رسالة خضراء: «تم ربط وحفظ الصفحة بنجاح في قاعدة البيانات السحابية»، وتتحول حالة البطاقة في قائمة الصفحات المرتبطة إلى «مرتبط حقيقي · جاهز للنشر» بدلاً من «وضع المحاكاة (MOCK)» أو «بانتظار حفظ الرمز الممدد».'
+            )
+          );
+          body.appendChild(steps);
+
+          const jumpRow = el('div', 'btn-row');
+          const goDashBtn = el('button', 'btn btn-primary btn-sm', 'الانتقال إلى لوحة التحكم');
+          goDashBtn.type = 'button';
+          goDashBtn.addEventListener('click', () => navigateToTab('dashboard'));
+
+          const goSchedBtn = el('button', 'btn btn-secondary btn-sm', 'الانتقال إلى الصفحات والجدولة');
+          goSchedBtn.type = 'button';
+          goSchedBtn.addEventListener('click', () => navigateToTab('scheduler'));
+
+          jumpRow.append(goDashBtn, goSchedBtn);
+          body.appendChild(jumpRow);
+        }
+      )
+    );
+
+    // 5. Testing & Running Daily Automated Publishing
+    wrap.appendChild(
+      buildCollapsibleSection(
+        'guide-sec-5',
+        '05',
+        'اختبار النشر وتشغيل النشر الآلي اليومي',
+        'إرسال منشور تجريبي مباشر، تفعيل المحرك، جدولة المهام، ومراقبة السجلات',
+        (body) => {
+          const steps = el('ol', 'guide-steps-list');
+          steps.append(
+            buildStepItem(
+              'إجراء «اختبار منشور تجريبي مباشر»:',
+              'من تبويب «الصفحات والجدولة» اختر صفحتك المحفوظة في بطاقة «اختبار منشور تجريبي مباشر»، راجع نص الاختبار، ثم اضغط زر «اختبار منشور تجريبي مباشر». عند النجاح سيظهر رمز الاستجابة 200 ومعرّف المنشور (post_id) — افتح صفحتك على فيسبوك للتأكد من ظهور المنشور فعلياً.'
+            ),
+            buildStepItem(
+              'تأكد من اعتماد النصوص في المكتبة:',
+              'لا يقبل محرك النشر الآلي إلا النصوص التي تحمل حالة «موثق» من تبويب «مكتبة المحتوى» أو بعد مراجعتها في «المدقق الشرعي (ATHAR VERIFY)».'
+            ),
+            buildStepItem(
+              'تفعيل محرك النشر الآلي على حالة «يعمل بانتظام»:',
+              'تأكد من شريط «محرك النشر الآلي» في «لوحة التحكم» أو «الصفحات والجدولة» أن الحالة هي «يعمل بانتظام» (وإلا اضغط «تشغيل النشر» أو «تفعيل وضع يعمل بانتظام»).'
+            ),
+            buildStepItem(
+              'إنشاء ومراجعة قواعد الجدولة في «طابور النشر الآلي»:',
+              'من نموذج «إنشاء قاعدة جدولة جديدة للنشر الآلي» حدّد الصفحة، والمحتوى الموثق (أو «اختيار ذكي تلقائي»)، ونمط التكرار (نشر يومي، أذكار الصباح، أذكار المساء، أو سنن يوم الجمعة)، والموعد بتوقيت Asia/Aden، ثم اضغط «حفظ الجدولة في الخادم».'
+            ),
+            buildStepItem(
+              'تشغيل المهام الفوري ومراقبة السجلات:',
+              'اضغط «فحص وتشغيل المستحقات الآن» أو «تنفيذ الآن» بجانب أي مهمة في الطابور، وتابع تحوّل حالتها إلى «منشور». بعدها افتح تبويب «التحليلات والسجلات» لمراجعة السجل التفصيلي لكل منشور ومعرّف المنشور على فيسبوك.'
+            )
+          );
+          body.appendChild(steps);
+
+          const checklist = el('div', 'guide-checklist');
+          [
+            '✓ تسجيل الدخول بنجاح وظهور «متصل بالخادم السحابي»',
+            '✓ حفظ اسم المساحة والفقيد وعبارة الإهداء في لوحة التحكم',
+            '✓ ربط الصفحة بحالة «مرتبط حقيقي · جاهز للنشر» دون MOCK',
+            '✓ نجاح المنشور التجريبي وظهور الحالة «منشور» في التحليلات والسجلات'
+          ].forEach((txt) => {
+            checklist.appendChild(el('div', 'guide-check-item', txt));
+          });
+          body.appendChild(checklist);
+
+          const jumpRow = el('div', 'btn-row');
+          const goSchedBtn = el('button', 'btn btn-primary btn-sm', 'فتح الصفحات والجدولة للاختبار');
+          goSchedBtn.type = 'button';
+          goSchedBtn.addEventListener('click', () => navigateToTab('scheduler'));
+
+          const goAnalyticsBtn = el('button', 'btn btn-secondary btn-sm', 'مراجعة التحليلات والسجلات');
+          goAnalyticsBtn.type = 'button';
+          goAnalyticsBtn.addEventListener('click', () => navigateToTab('analytics'));
+
+          jumpRow.append(goSchedBtn, goAnalyticsBtn);
+          body.appendChild(jumpRow);
+        }
+      )
+    );
+
+    viewport.replaceChildren(wrap);
   }
 
   function renderActiveTab() {
@@ -2270,11 +2820,7 @@
   document.getElementById('nav-list').addEventListener('click', (e) => {
     const btn = e.target.closest('.nav-btn');
     if (!btn) return;
-    document.querySelectorAll('.nav-btn').forEach((b) => b.classList.remove('active'));
-    btn.classList.add('active');
-    activeTab = btn.dataset.tab;
-    sessionStorage.setItem('athar_active_tab', activeTab);
-    renderActiveTab();
+    navigateToTab(btn.dataset.tab);
   });
 
   // Sync active nav button highlight on initial load

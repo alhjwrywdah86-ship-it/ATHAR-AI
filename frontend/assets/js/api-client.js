@@ -490,6 +490,44 @@
     ];
   }
 
+  const GUIDE_LICENSE_STORAGE_KEY = 'athar_guide_license_config';
+  const DEFAULT_GUIDE_LICENSE = {
+    provider_name: 'وضاح أحمد حسن الزليل',
+    phone: '00967717763050',
+    email: '',
+    order_url: 'https://wa.me/967717763050',
+    license_note:
+      'للحصول على نسخة كاملة من نظام ATHAR AI | أثر أو طلب ترخيص تشغيل تجاري لعملائك مع الدعم الفني، يمكنك التقديم عبر الرابط أو بيانات التواصل التالية.'
+  };
+
+  function getGuideLicenseConfig() {
+    try {
+      const raw = localStorage.getItem(GUIDE_LICENSE_STORAGE_KEY);
+      if (!raw) return Object.assign({}, DEFAULT_GUIDE_LICENSE);
+      const parsed = JSON.parse(raw);
+      return Object.assign({}, DEFAULT_GUIDE_LICENSE, parsed && typeof parsed === 'object' ? parsed : {});
+    } catch {
+      return Object.assign({}, DEFAULT_GUIDE_LICENSE);
+    }
+  }
+
+  function saveGuideLicenseConfig(cfg) {
+    const clean = {
+      provider_name: String((cfg && cfg.provider_name) || '').trim() || DEFAULT_GUIDE_LICENSE.provider_name,
+      phone: String((cfg && cfg.phone) || '').trim() || DEFAULT_GUIDE_LICENSE.phone,
+      email: String((cfg && cfg.email) || '').trim().toLowerCase(),
+      order_url: String((cfg && cfg.order_url) || '').trim() || DEFAULT_GUIDE_LICENSE.order_url,
+      license_note: String((cfg && cfg.license_note) || '').trim() || DEFAULT_GUIDE_LICENSE.license_note
+    };
+    localStorage.setItem(GUIDE_LICENSE_STORAGE_KEY, JSON.stringify(clean));
+    return clean;
+  }
+
+  function resetGuideLicenseConfig() {
+    localStorage.removeItem(GUIDE_LICENSE_STORAGE_KEY);
+    return Object.assign({}, DEFAULT_GUIDE_LICENSE);
+  }
+
   global.AtharApi = {
     DEFAULT_API_BASE,
     REAL_PILOT_PAGE_ID,
@@ -523,6 +561,10 @@
     loadLocalWorkspaces,
     isValidEmail,
     generateDedicationTemplates,
+    DEFAULT_GUIDE_LICENSE,
+    getGuideLicenseConfig,
+    saveGuideLicenseConfig,
+    resetGuideLicenseConfig,
     formatAdenDateTime,
     utcIsoToAdenInput,
     adenInputToUtcIso,

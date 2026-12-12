@@ -456,7 +456,7 @@ export default function App() {
             <AnalyticsView workspaceId={activeWorkspaceId} token={token} onNotify={notify} />
           )}
 
-          {activeTab === 'guide' && <GuideView />}
+          {activeTab === 'guide' && <GuideView onNavigateTab={(t) => setActiveTab(t)} />}
         </main>
       </div>
 
