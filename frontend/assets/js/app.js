@@ -1115,7 +1115,7 @@
     const wrap = el('div', 'form-stack');
 
     // 0. Engine & Timezone Status Bar
-    const engineCard = el('section', 'card card-emerald form-stack');
+    const engineCard = el('section', 'card card-gold form-stack');
     const engineBar = el('div', 'engine-bar');
     const engineInfo = el('div', 'form-stack');
     engineInfo.style.gap = '4px';
@@ -2252,10 +2252,10 @@
       return;
     }
 
-    const card = el('section', 'card card-emerald form-stack');
+    const card = el('section', 'card card-gold form-stack');
     const logHead = el('div', 'card-header-row');
     logHead.appendChild(el('h3', '', 'سجل عمليات النشر'));
-    logHead.appendChild(el('span', 'card-badge', ((res.logs || []).length) + ' عملية مسجلة'));
+    logHead.appendChild(el('span', 'card-badge is-gold', ((res.logs || []).length) + ' عملية مسجلة'));
     card.appendChild(logHead);
 
     const tblWrap = el('div', 'table-wrap');

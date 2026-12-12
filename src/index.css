@@ -8,8 +8,9 @@
 
   body {
     min-height: 100vh;
-    background-color: #f7fbf8;
-    background-image: linear-gradient(180deg, #eaf5ee 0%, #f4faf6 240px, #f7fbf8 100%);
+    background-color: #f4faf6;
+    background-image: linear-gradient(180deg, #dcfce7 0%, #eaf7ee 260px, #f4faf6 620px, #f9fcf9 100%);
+    background-attachment: fixed;
     color: #0f172a;
     margin: 0;
   }
