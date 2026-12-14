@@ -41,6 +41,7 @@ from app.db.models import (
 )
 from app.services.publisher import (
     execute_schedule_item,
+    format_utc_iso,
     get_workspace_today_start_utc,
     normalize_to_utc,
     run_due_schedules_tick,
@@ -231,22 +232,12 @@ async def cron_tick(
             raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="مفتاح التشغيل الآلي غير صالح")
 
     summary = await run_due_schedules_tick(db)
-    pending_remaining = (
-        db.query(func.count(PublishSchedule.id))
-        .join(Workspace, Workspace.id == PublishSchedule.workspace_id)
-        .filter(PublishSchedule.status == "pending", Workspace.engine_status == "running")
-        .scalar()
-        or 0
-    )
     return {
         "ok": True,
         "scheduler": "active",
-        "checked_at_utc": datetime.now(timezone.utc).isoformat(),
-        "processed": summary["processed"],
+        "due": summary.get("due", 0),
         "published": summary["published"],
         "failed": summary["failed"],
-        "skipped_daily_limit": summary.get("skipped_daily_limit", 0),
-        "pending_remaining": pending_remaining,
     }
 
 
@@ -524,7 +515,7 @@ def get_dashboard(
             "platform_post_id": log.platform_post_id,
             "status": log.status,
             "error_message": log.error_message,
-            "published_at": log.published_at,
+            "published_at": format_utc_iso(log.published_at),
         }
         for log, social, sched, content in recent_log_rows
     ]
@@ -543,7 +534,7 @@ def get_dashboard(
             "connected_pages": conn_pages,
             "published_today": pub_today,
             "daily_post_limit": ws.daily_post_limit,
-            "last_published_at": last_log.published_at if last_log else None,
+            "last_published_at": format_utc_iso(last_log.published_at) if last_log else None,
         },
         "health": {
             "engine": ws.engine_status,
@@ -1134,11 +1125,11 @@ def serialize_schedule(
         "platform": social.platform if social else "facebook",
         "card_design_id": sched.card_design_id,
         "card_template": card.template_name if card else None,
-        "scheduled_for": sched.scheduled_for,
+        "scheduled_for": format_utc_iso(sched.scheduled_for),
         "recurrence_rule": sched.recurrence_rule,
         "status": sched.status,
         "retry_count": sched.retry_count,
-        "created_at": sched.created_at,
+        "created_at": format_utc_iso(sched.created_at),
     }
 
 
@@ -1217,9 +1208,9 @@ async def create_schedule(
         datetime.now(timezone.utc)
         if payload.publish_now
         else (
-            normalize_to_utc(payload.scheduled_for, ws.timezone)
+            normalize_to_utc(payload.scheduled_for, ws.timezone or "Asia/Aden")
             if payload.scheduled_for is not None
-            else datetime.now(timezone.utc) + timedelta(hours=1)
+            else datetime.now(timezone.utc) + timedelta(minutes=5)
         )
     )
     sched = PublishSchedule(
@@ -1294,7 +1285,7 @@ def update_schedule(
         sched.recurrence_rule = payload.recurrence_rule
 
     if payload.scheduled_for is not None:
-        sched.scheduled_for = normalize_to_utc(payload.scheduled_for, ws.timezone)
+        sched.scheduled_for = normalize_to_utc(payload.scheduled_for, ws.timezone or "Asia/Aden")
 
     if payload.status is not None:
         if payload.status not in {"pending", "cancelled"}:
@@ -1391,7 +1382,7 @@ def get_analytics(ws: Workspace = Depends(get_owned_workspace), db: Session = De
             "platform_post_id": log.platform_post_id,
             "status": log.status,
             "error_message": log.error_message,
-            "published_at": log.published_at,
+            "published_at": format_utc_iso(log.published_at),
         }
         for log, social, sched, content in log_rows
     ]

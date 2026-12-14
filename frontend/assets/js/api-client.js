@@ -358,23 +358,35 @@
     }
   }
 
-  function formatAdenDateTime(iso, tzName) {
-    if (!iso) return '—';
-    try {
-      return new Intl.DateTimeFormat('ar-EG', {
-        timeZone: tzName || 'Asia/Aden',
-        dateStyle: 'medium',
-        timeStyle: 'short'
-      }).format(new Date(iso));
-    } catch {
-      return String(iso);
+  function parseServerTimestampUtc(iso) {
+    if (!iso) return null;
+    if (iso instanceof Date) {
+      return Number.isNaN(iso.getTime()) ? null : iso;
     }
+    let raw = String(iso).trim();
+    if (!raw) return null;
+    // Normalize naive timestamps (no Z or +/-HH:MM offset) as UTC
+    if (/^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(:\d{2}(\.\d+)?)?$/.test(raw)) {
+      raw = raw.replace(' ', 'T') + 'Z';
+    }
+    const d = new Date(raw);
+    return Number.isNaN(d.getTime()) ? null : d;
   }
 
   function getTimezoneOffsetMinutes(tzName, utcDate) {
+    const cleanTz = String(tzName || 'Asia/Aden').trim() || 'Asia/Aden';
+    if (cleanTz === 'Asia/Aden' || cleanTz === 'Asia/Riyadh') {
+      return 180; // Fixed UTC+03:00 year-round, independent of browser/device ICU data
+    }
+    if (cleanTz === 'Asia/Dubai') {
+      return 240;
+    }
+    if (cleanTz === 'UTC' || cleanTz === 'Etc/UTC') {
+      return 0;
+    }
     try {
       const parts = new Intl.DateTimeFormat('en-US', {
-        timeZone: tzName || 'Asia/Aden',
+        timeZone: cleanTz,
         year: 'numeric',
         month: '2-digit',
         day: '2-digit',
@@ -402,20 +414,38 @@
     }
   }
 
+  function formatAdenDateTime(iso, tzName) {
+    const d = parseServerTimestampUtc(iso);
+    if (!d) return iso ? String(iso) : '—';
+    const targetTz = String(tzName || 'Asia/Aden').trim() || 'Asia/Aden';
+    const offsetMinutes = getTimezoneOffsetMinutes(targetTz, d);
+    const shifted = new Date(d.getTime() + offsetMinutes * 60000);
+    try {
+      return new Intl.DateTimeFormat('ar-EG', {
+        timeZone: 'UTC',
+        dateStyle: 'medium',
+        timeStyle: 'short'
+      }).format(shifted);
+    } catch {
+      return shifted.toISOString().slice(0, 16).replace('T', ' ');
+    }
+  }
+
   function utcIsoToAdenInput(iso, tzName) {
-    const d = iso ? new Date(iso) : new Date(Date.now() + 3600000);
-    const valid = Number.isNaN(d.getTime()) ? new Date(Date.now() + 3600000) : d;
-    const offsetMinutes = getTimezoneOffsetMinutes(tzName || 'Asia/Aden', valid);
-    const shifted = new Date(valid.getTime() + offsetMinutes * 60000);
+    const d = parseServerTimestampUtc(iso) || new Date(Date.now() + 5 * 60000);
+    const targetTz = String(tzName || 'Asia/Aden').trim() || 'Asia/Aden';
+    const offsetMinutes = getTimezoneOffsetMinutes(targetTz, d);
+    const shifted = new Date(d.getTime() + offsetMinutes * 60000);
     return shifted.toISOString().slice(0, 16);
   }
 
   function adenInputToUtcIso(localVal, tzName) {
-    if (!localVal) return new Date(Date.now() + 3600000).toISOString();
+    if (!localVal) return new Date(Date.now() + 5 * 60000).toISOString();
+    const targetTz = String(tzName || 'Asia/Aden').trim() || 'Asia/Aden';
     const match = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})$/.exec(String(localVal).trim());
     if (!match) {
-      const parsed = new Date(localVal);
-      return Number.isNaN(parsed.getTime()) ? new Date(Date.now() + 3600000).toISOString() : parsed.toISOString();
+      const parsed = parseServerTimestampUtc(localVal);
+      return parsed ? parsed.toISOString() : new Date(Date.now() + 5 * 60000).toISOString();
     }
     const naiveUtcMs = Date.UTC(
       Number(match[1]),
@@ -425,9 +455,9 @@
       Number(match[5]),
       0
     );
-    const offset1 = getTimezoneOffsetMinutes(tzName || 'Asia/Aden', new Date(naiveUtcMs));
+    const offset1 = getTimezoneOffsetMinutes(targetTz, new Date(naiveUtcMs));
     const approxUtc = new Date(naiveUtcMs - offset1 * 60000);
-    const offset2 = getTimezoneOffsetMinutes(tzName || 'Asia/Aden', approxUtc);
+    const offset2 = getTimezoneOffsetMinutes(targetTz, approxUtc);
     return new Date(naiveUtcMs - offset2 * 60000).toISOString();
   }
 

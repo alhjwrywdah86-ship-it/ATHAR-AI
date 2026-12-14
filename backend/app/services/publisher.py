@@ -26,6 +26,8 @@ _TICK_LOCK = asyncio.Lock()
 
 def resolve_timezone(tz_name: Optional[str]) -> ZoneInfo | timezone:
     tz_label = (tz_name or "Asia/Aden").strip() or "Asia/Aden"
+    if tz_label == "Asia/Aden":
+        return timezone(timedelta(hours=3))
     try:
         return ZoneInfo(tz_label)
     except Exception:
@@ -37,6 +39,12 @@ def ensure_utc(dt: datetime) -> datetime:
     if dt.tzinfo is None:
         return dt.replace(tzinfo=timezone.utc)
     return dt.astimezone(timezone.utc)
+
+
+def format_utc_iso(dt: Optional[datetime]) -> Optional[str]:
+    if dt is None:
+        return None
+    return ensure_utc(dt).isoformat().replace("+00:00", "Z")
 
 
 def normalize_to_utc(dt: datetime, tz_name: Optional[str] = "Asia/Aden") -> datetime:
@@ -345,6 +353,7 @@ async def run_due_schedules_tick(db: Session, workspace_id: Optional[str] = None
 
         candidates = query.order_by(asc(PublishSchedule.scheduled_for)).limit(100).all()
         due_rows = [(sched.id, ws.id) for sched, ws in candidates if ensure_utc(sched.scheduled_for) <= now]
+        due_count = len(due_rows)
 
         published = 0
         failed = 0
@@ -375,13 +384,15 @@ async def run_due_schedules_tick(db: Session, workspace_id: Optional[str] = None
 
         if processed > 0 or skipped_daily_limit > 0:
             logger.info(
-                "Scheduler tick processed=%d published=%d failed=%d skipped_daily_limit=%d",
+                "Scheduler tick due=%d processed=%d published=%d failed=%d skipped_daily_limit=%d",
+                due_count,
                 processed,
                 published,
                 failed,
                 skipped_daily_limit,
             )
         return {
+            "due": due_count,
             "processed": processed,
             "published": published,
             "failed": failed,

@@ -2006,14 +2006,14 @@
     sRecSelect.value = 'daily';
     sRecWrap.appendChild(sRecSelect);
 
-    // Datetime input in Asia/Aden
+    // Datetime input always in Asia/Aden (+03:00), defaulting to current Aden time + 5 minutes
     const sTimeWrap = el('div', 'form-stack');
     sTimeWrap.style.gap = '6px';
-    sTimeWrap.appendChild(el('label', 'field-label', 'وقت وموعد التنفيذ (' + wsTimezone + ')'));
+    sTimeWrap.appendChild(el('label', 'field-label', 'وقت وموعد التنفيذ (Asia/Aden)'));
     const sTimeInput = el('input', 'input ltr mono');
     sTimeInput.type = 'datetime-local';
     sTimeInput.required = true;
-    sTimeInput.value = window.AtharApi.utcIsoToAdenInput(new Date(Date.now() + 3600000).toISOString(), wsTimezone);
+    sTimeInput.value = window.AtharApi.utcIsoToAdenInput(new Date(Date.now() + 5 * 60000).toISOString(), 'Asia/Aden');
     sTimeWrap.appendChild(sTimeInput);
 
     schedGrid.append(sPageWrap, sContentWrap, sRecWrap, sTimeWrap);
@@ -2026,7 +2026,7 @@
       if (editingSchedule.social_account_id) sPageSelect.value = editingSchedule.social_account_id;
       sContentSelect.value = editingSchedule.content_id || '';
       sRecSelect.value = editingSchedule.recurrence_rule || 'daily';
-      sTimeInput.value = window.AtharApi.utcIsoToAdenInput(editingSchedule.scheduled_for, wsTimezone);
+      sTimeInput.value = window.AtharApi.utcIsoToAdenInput(editingSchedule.scheduled_for, 'Asia/Aden');
     }
 
     const schedBtnRow = el('div', 'btn-row');
@@ -2055,7 +2055,7 @@
 
       const selectedContentId = sContentSelect.value || null;
       const recurrenceRule = sRecSelect.value || 'daily';
-      const scheduledIso = window.AtharApi.adenInputToUtcIso(sTimeInput.value, wsTimezone);
+      const scheduledIso = window.AtharApi.adenInputToUtcIso(sTimeInput.value, 'Asia/Aden');
       const targetAcc = accounts.find((a) => a.id === targetAccId) || realPilotAccount;
       const targetContent = selectedContentId ? verifiedItems.find((i) => i.id === selectedContentId) : null;
 
@@ -2201,7 +2201,7 @@
       const tbl = el('table', 'table');
       const thead = el('thead');
       const hrow = el('tr');
-      ['المحتوى', 'الصفحة', 'التكرار', 'موعد التنفيذ (' + wsTimezone + ')', 'الحالة', 'إجراءات'].forEach((h) =>
+      ['المحتوى', 'الصفحة', 'التكرار', 'موعد التنفيذ (Asia/Aden)', 'الحالة', 'إجراءات'].forEach((h) =>
         hrow.appendChild(el('th', '', h))
       );
       thead.appendChild(hrow);
@@ -2284,7 +2284,7 @@
           el('td', '', s.content_title || 'اختيار ذكي تلقائي (من الموثق)'),
           el('td', '', pageCellText),
           el('td', '', RECURRENCE_LABELS[s.recurrence_rule] || s.recurrence_rule),
-          el('td', 'mono', window.AtharApi.formatAdenDateTime(s.scheduled_for, wsTimezone)),
+          el('td', 'mono', window.AtharApi.formatAdenDateTime(s.scheduled_for, 'Asia/Aden')),
           statusCell,
           actionCell
         );
@@ -2347,7 +2347,7 @@
             ? 'sched-status-failed'
             : 'sched-status-pending';
       tr.append(
-        el('td', 'mono', l.published_at || '—'),
+        el('td', 'mono', l.published_at ? window.AtharApi.formatAdenDateTime(l.published_at, 'Asia/Aden') : '—'),
         el('td', '', l.page_name || '—'),
         el('td', statusClass, l.status || '—'),
         el('td', 'mono', l.platform_post_id || l.error_message || '—')
