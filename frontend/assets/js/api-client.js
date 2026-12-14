@@ -206,7 +206,13 @@
       headers['Authorization'] = 'Bearer ' + token;
     }
 
-    const resp = await fetch(base + cleanPath, Object.assign({}, options, { headers }));
+    const method = ((options && options.method) || 'GET').toUpperCase();
+    const fetchOpts = Object.assign(
+      method === 'GET' ? { cache: 'no-store' } : {},
+      options,
+      { headers }
+    );
+    const resp = await fetch(base + cleanPath, fetchOpts);
     const data = await resp.json().catch(() => ({}));
 
     if (resp.status === 401 && !cleanPath.startsWith('/api/v1/auth/login') && !cleanPath.startsWith('/api/v1/auth/register')) {
@@ -365,21 +371,64 @@
     }
   }
 
-  function utcIsoToAdenInput(iso) {
+  function getTimezoneOffsetMinutes(tzName, utcDate) {
+    try {
+      const parts = new Intl.DateTimeFormat('en-US', {
+        timeZone: tzName || 'Asia/Aden',
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit',
+        hour: '2-digit',
+        minute: '2-digit',
+        second: '2-digit',
+        hour12: false
+      }).formatToParts(utcDate);
+      const map = {};
+      parts.forEach((p) => {
+        map[p.type] = p.value;
+      });
+      const hr = map.hour === '24' ? '00' : map.hour;
+      const asUtc = Date.UTC(
+        Number(map.year),
+        Number(map.month) - 1,
+        Number(map.day),
+        Number(hr),
+        Number(map.minute),
+        Number(map.second)
+      );
+      return Math.round((asUtc - utcDate.getTime()) / 60000);
+    } catch {
+      return 180; // Asia/Aden UTC+03:00 fallback
+    }
+  }
+
+  function utcIsoToAdenInput(iso, tzName) {
     const d = iso ? new Date(iso) : new Date(Date.now() + 3600000);
     const valid = Number.isNaN(d.getTime()) ? new Date(Date.now() + 3600000) : d;
-    // Asia/Aden is fixed UTC+03:00 year-round
-    const shifted = new Date(valid.getTime() + 3 * 3600000);
+    const offsetMinutes = getTimezoneOffsetMinutes(tzName || 'Asia/Aden', valid);
+    const shifted = new Date(valid.getTime() + offsetMinutes * 60000);
     return shifted.toISOString().slice(0, 16);
   }
 
-  function adenInputToUtcIso(localVal) {
+  function adenInputToUtcIso(localVal, tzName) {
     if (!localVal) return new Date(Date.now() + 3600000).toISOString();
-    const parsed = new Date(localVal + ':00+03:00');
-    if (Number.isNaN(parsed.getTime())) {
-      return new Date(Date.now() + 3600000).toISOString();
+    const match = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})$/.exec(String(localVal).trim());
+    if (!match) {
+      const parsed = new Date(localVal);
+      return Number.isNaN(parsed.getTime()) ? new Date(Date.now() + 3600000).toISOString() : parsed.toISOString();
     }
-    return parsed.toISOString();
+    const naiveUtcMs = Date.UTC(
+      Number(match[1]),
+      Number(match[2]) - 1,
+      Number(match[3]),
+      Number(match[4]),
+      Number(match[5]),
+      0
+    );
+    const offset1 = getTimezoneOffsetMinutes(tzName || 'Asia/Aden', new Date(naiveUtcMs));
+    const approxUtc = new Date(naiveUtcMs - offset1 * 60000);
+    const offset2 = getTimezoneOffsetMinutes(tzName || 'Asia/Aden', approxUtc);
+    return new Date(naiveUtcMs - offset2 * 60000).toISOString();
   }
 
   function workspaceBackupKey(workspaceId) {

@@ -28,6 +28,9 @@ class Settings(BaseSettings):
     STORAGE_PROVIDER: str = "local"  # local | s3
     META_GRAPH_API_VERSION: str = "v21.0"
 
+    SCHEDULER_INTERVAL_SECONDS: int = 60
+    CRON_SECRET_KEY: str = ""
+
     CORS_ORIGINS: str = "http://localhost:3000,http://localhost:8080,https://alhjwrywdah86-ship-it.github.io"
 
     @property

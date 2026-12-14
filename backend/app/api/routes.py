@@ -2,13 +2,14 @@ import csv
 import io
 import json
 import re
+import secrets
 from datetime import datetime, timedelta, timezone
 from typing import List, Optional
 
 import httpx
-from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from pydantic import BaseModel, Field
+from pydantic import AliasChoices, BaseModel, Field
 from sqlalchemy import desc, func
 from sqlalchemy.orm import Session
 
@@ -41,6 +42,7 @@ from app.db.models import (
 from app.services.publisher import (
     execute_schedule_item,
     get_workspace_today_start_utc,
+    normalize_to_utc,
     run_due_schedules_tick,
 )
 from app.services.verifier import run_athar_verify
@@ -146,7 +148,10 @@ class ScheduleCreateRequest(BaseModel):
     content_id: Optional[str] = None
     social_account_id: str
     card_design_id: Optional[str] = None
-    scheduled_for: Optional[datetime] = None
+    scheduled_for: Optional[datetime] = Field(
+        default=None,
+        validation_alias=AliasChoices("scheduled_for", "scheduled_at"),
+    )
     recurrence_rule: str = "once"
     publish_now: bool = False
 
@@ -155,7 +160,10 @@ class ScheduleUpdateRequest(BaseModel):
     content_id: Optional[str] = None
     social_account_id: Optional[str] = None
     card_design_id: Optional[str] = None
-    scheduled_for: Optional[datetime] = None
+    scheduled_for: Optional[datetime] = Field(
+        default=None,
+        validation_alias=AliasChoices("scheduled_for", "scheduled_at"),
+    )
     recurrence_rule: Optional[str] = None
     status: Optional[str] = None
 
@@ -203,6 +211,42 @@ def health_check(db: Session = Depends(get_db)):
         "storage_provider": settings.STORAGE_PROVIDER,
         "meta_graph_version": settings.META_GRAPH_API_VERSION,
         "scheduler": "active",
+    }
+
+
+@router.api_route("/cron/tick", methods=["GET", "POST"])
+async def cron_tick(
+    request: Request,
+    key: Optional[str] = Query(default=None),
+    db: Session = Depends(get_db),
+):
+    settings = get_settings()
+    expected_key = (settings.CRON_SECRET_KEY or "").strip()
+    if expected_key:
+        header_key = (request.headers.get("X-Cron-Key") or "").strip()
+        auth_header = (request.headers.get("Authorization") or "").strip()
+        bearer_key = auth_header[7:].strip() if auth_header.lower().startswith("bearer ") else ""
+        provided = (key or "").strip() or header_key or bearer_key
+        if not provided or not secrets.compare_digest(provided, expected_key):
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="مفتاح التشغيل الآلي غير صالح")
+
+    summary = await run_due_schedules_tick(db)
+    pending_remaining = (
+        db.query(func.count(PublishSchedule.id))
+        .join(Workspace, Workspace.id == PublishSchedule.workspace_id)
+        .filter(PublishSchedule.status == "pending", Workspace.engine_status == "running")
+        .scalar()
+        or 0
+    )
+    return {
+        "ok": True,
+        "scheduler": "active",
+        "checked_at_utc": datetime.now(timezone.utc).isoformat(),
+        "processed": summary["processed"],
+        "published": summary["published"],
+        "failed": summary["failed"],
+        "skipped_daily_limit": summary.get("skipped_daily_limit", 0),
+        "pending_remaining": pending_remaining,
     }
 
 
@@ -1172,7 +1216,11 @@ async def create_schedule(
     sched_time = (
         datetime.now(timezone.utc)
         if payload.publish_now
-        else (payload.scheduled_for or datetime.now(timezone.utc) + timedelta(hours=1))
+        else (
+            normalize_to_utc(payload.scheduled_for, ws.timezone)
+            if payload.scheduled_for is not None
+            else datetime.now(timezone.utc) + timedelta(hours=1)
+        )
     )
     sched = PublishSchedule(
         workspace_id=ws.id,
@@ -1246,7 +1294,7 @@ def update_schedule(
         sched.recurrence_rule = payload.recurrence_rule
 
     if payload.scheduled_for is not None:
-        sched.scheduled_for = payload.scheduled_for
+        sched.scheduled_for = normalize_to_utc(payload.scheduled_for, ws.timezone)
 
     if payload.status is not None:
         if payload.status not in {"pending", "cancelled"}:

@@ -1017,9 +1017,18 @@
   let schedulerEditPageId = null;
   let schedulerEditScheduleId = null;
   let schedulerTestResult = null;
+  let schedulerPollTimer = null;
   const memoryDraftTokens = {};
 
+  function stopSchedulerPolling() {
+    if (schedulerPollTimer) {
+      clearInterval(schedulerPollTimer);
+      schedulerPollTimer = null;
+    }
+  }
+
   async function renderScheduler() {
+    stopSchedulerPolling();
     const demo = window.AtharApi.demoState;
     const isLive = window.AtharApi.hasLiveSession();
     let accRes = { accounts: [] };
@@ -1085,32 +1094,37 @@
     // Resolve authoritative account details so schedules never display "-" or old demo ID
     const realPilotAccount =
       accounts.find((a) => a.page_id === window.AtharApi.REAL_PILOT_PAGE_ID) || accounts[0] || null;
-    const schedules = rawSchedules.map((s) => {
-      const linkedAcc =
-        accounts.find((a) => a.id === s.social_account_id) ||
-        accounts.find((a) => a.page_id === s.page_id) ||
-        realPilotAccount;
-      const linkedContent = s.content_id ? allItems.find((i) => i.id === s.content_id) : null;
-      const resolvedPageId =
-        linkedAcc && linkedAcc.page_id
-          ? linkedAcc.page_id
-          : s.page_id === window.AtharApi.LEGACY_DEMO_PAGE_ID
-            ? window.AtharApi.REAL_PILOT_PAGE_ID
-            : s.page_id || window.AtharApi.REAL_PILOT_PAGE_ID;
-      const resolvedPageName =
-        linkedAcc && linkedAcc.page_name
-          ? linkedAcc.page_name
-          : !s.page_name || s.page_name.indexOf('وضع المحاكاة') !== -1
-            ? window.AtharApi.REAL_PILOT_PAGE_NAME
-            : s.page_name;
-      return Object.assign({}, s, {
-        social_account_id: s.social_account_id || (linkedAcc ? linkedAcc.id : ''),
-        page_id: resolvedPageId,
-        page_name: resolvedPageName,
-        content_title:
-          s.content_title || (linkedContent ? linkedContent.title : 'اختيار ذكي تلقائي (من الموثق)')
+
+    function normalizeSchedulesList(list) {
+      return (list || []).map((s) => {
+        const linkedAcc =
+          accounts.find((a) => a.id === s.social_account_id) ||
+          accounts.find((a) => a.page_id === s.page_id) ||
+          realPilotAccount;
+        const linkedContent = s.content_id ? allItems.find((i) => i.id === s.content_id) : null;
+        const resolvedPageId =
+          linkedAcc && linkedAcc.page_id
+            ? linkedAcc.page_id
+            : s.page_id === window.AtharApi.LEGACY_DEMO_PAGE_ID
+              ? window.AtharApi.REAL_PILOT_PAGE_ID
+              : s.page_id || window.AtharApi.REAL_PILOT_PAGE_ID;
+        const resolvedPageName =
+          linkedAcc && linkedAcc.page_name
+            ? linkedAcc.page_name
+            : !s.page_name || s.page_name.indexOf('وضع المحاكاة') !== -1
+              ? window.AtharApi.REAL_PILOT_PAGE_NAME
+              : s.page_name;
+        return Object.assign({}, s, {
+          social_account_id: s.social_account_id || (linkedAcc ? linkedAcc.id : ''),
+          page_id: resolvedPageId,
+          page_name: resolvedPageName,
+          content_title:
+            s.content_title || (linkedContent ? linkedContent.title : 'اختيار ذكي تلقائي (من الموثق)')
+        });
       });
-    });
+    }
+
+    let schedules = normalizeSchedulesList(rawSchedules);
 
     const wrap = el('div', 'form-stack');
 
@@ -1999,7 +2013,7 @@
     const sTimeInput = el('input', 'input ltr mono');
     sTimeInput.type = 'datetime-local';
     sTimeInput.required = true;
-    sTimeInput.value = window.AtharApi.utcIsoToAdenInput(new Date(Date.now() + 3600000).toISOString());
+    sTimeInput.value = window.AtharApi.utcIsoToAdenInput(new Date(Date.now() + 3600000).toISOString(), wsTimezone);
     sTimeWrap.appendChild(sTimeInput);
 
     schedGrid.append(sPageWrap, sContentWrap, sRecWrap, sTimeWrap);
@@ -2012,7 +2026,7 @@
       if (editingSchedule.social_account_id) sPageSelect.value = editingSchedule.social_account_id;
       sContentSelect.value = editingSchedule.content_id || '';
       sRecSelect.value = editingSchedule.recurrence_rule || 'daily';
-      sTimeInput.value = window.AtharApi.utcIsoToAdenInput(editingSchedule.scheduled_for);
+      sTimeInput.value = window.AtharApi.utcIsoToAdenInput(editingSchedule.scheduled_for, wsTimezone);
     }
 
     const schedBtnRow = el('div', 'btn-row');
@@ -2041,7 +2055,7 @@
 
       const selectedContentId = sContentSelect.value || null;
       const recurrenceRule = sRecSelect.value || 'daily';
-      const scheduledIso = window.AtharApi.adenInputToUtcIso(sTimeInput.value);
+      const scheduledIso = window.AtharApi.adenInputToUtcIso(sTimeInput.value, wsTimezone);
       const targetAcc = accounts.find((a) => a.id === targetAccId) || realPilotAccount;
       const targetContent = selectedContentId ? verifiedItems.find((i) => i.id === selectedContentId) : null;
 
@@ -2133,12 +2147,56 @@
     schedFormCard.appendChild(schedForm);
     wrap.appendChild(schedFormCard);
 
-    // 4. Automated Publish Queue Table
+    // 4. Automated Publish Queue Table (updated in-place from PostgreSQL without resetting forms)
     const schedCard = el('section', 'card card-emerald form-stack');
-    schedCard.appendChild(el('h3', '', 'طابور النشر الآلي (' + schedules.length + ')'));
-    if (schedules.length === 0) {
-      schedCard.appendChild(el('p', 'meta-text', 'لا توجد مهام مجدولة حالياً.'));
-    } else {
+
+    async function refreshSchedulesFromServer(showFeedback) {
+      if (!window.AtharApi.hasLiveSession()) return;
+      try {
+        const fresh = await window.AtharApi.request(
+          '/api/v1/workspaces/' + activeWorkspaceId + '/schedules'
+        );
+        const list = Array.isArray(fresh && fresh.schedules) ? fresh.schedules : [];
+        window.AtharApi.saveSchedulesBackup(activeWorkspaceId, list);
+        schedules = normalizeSchedulesList(list);
+        renderQueueSection();
+        if (showFeedback) {
+          showToast('تم تحديث طابور النشر الآلي مباشرة من قاعدة البيانات');
+        }
+      } catch (err) {
+        if (showFeedback) {
+          showToast((err && err.message) || 'تعذر تحديث الطابور من الخادم', true);
+        }
+      }
+    }
+
+    function renderQueueSection() {
+      schedCard.replaceChildren();
+      const queueHead = el('div', 'card-header-row');
+      queueHead.appendChild(el('h3', '', 'طابور النشر الآلي (' + schedules.length + ')'));
+
+      const queueActions = el('div', 'btn-row');
+      if (window.AtharApi.hasLiveSession()) {
+        const syncBtn = el('button', 'btn btn-secondary btn-sm', 'تحديث الحالة من الخادم');
+        syncBtn.type = 'button';
+        syncBtn.addEventListener('click', async () => {
+          syncBtn.disabled = true;
+          try {
+            await refreshSchedulesFromServer(true);
+          } finally {
+            syncBtn.disabled = false;
+          }
+        });
+        queueActions.appendChild(syncBtn);
+      }
+      queueHead.appendChild(queueActions);
+      schedCard.appendChild(queueHead);
+
+      if (schedules.length === 0) {
+        schedCard.appendChild(el('p', 'meta-text', 'لا توجد مهام مجدولة حالياً.'));
+        return;
+      }
+
       const tblWrap = el('div', 'table-wrap');
       const tbl = el('table', 'table');
       const thead = el('thead');
@@ -2236,9 +2294,21 @@
       tblWrap.appendChild(tbl);
       schedCard.appendChild(tblWrap);
     }
+
+    renderQueueSection();
     wrap.appendChild(schedCard);
 
     viewport.replaceChildren(wrap);
+
+    if (isLive) {
+      schedulerPollTimer = setInterval(() => {
+        if (activeTab !== 'scheduler' || !window.AtharApi.hasLiveSession()) {
+          stopSchedulerPolling();
+          return;
+        }
+        refreshSchedulesFromServer(false);
+      }, 30000);
+    }
   }
 
   async function renderAnalytics() {
@@ -2292,6 +2362,9 @@
 
   function navigateToTab(tabId) {
     if (!VALID_TABS.has(tabId)) return;
+    if (tabId !== 'scheduler') {
+      stopSchedulerPolling();
+    }
     activeTab = tabId;
     sessionStorage.setItem('athar_active_tab', activeTab);
     document.querySelectorAll('.nav-btn').forEach((b) => {

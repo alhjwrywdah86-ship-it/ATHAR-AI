@@ -1,7 +1,8 @@
+import asyncio
 import base64
 import logging
 from datetime import datetime, timedelta, timezone
-from typing import Dict, Optional, Tuple
+from typing import Dict, Optional, Set, Tuple
 from zoneinfo import ZoneInfo
 
 import httpx
@@ -20,38 +21,59 @@ from app.db.models import (
 )
 
 logger = logging.getLogger("athar.scheduler")
+_TICK_LOCK = asyncio.Lock()
+
+
+def resolve_timezone(tz_name: Optional[str]) -> ZoneInfo | timezone:
+    tz_label = (tz_name or "Asia/Aden").strip() or "Asia/Aden"
+    try:
+        return ZoneInfo(tz_label)
+    except Exception:
+        return timezone(timedelta(hours=3))  # Asia/Aden UTC+03:00 fallback
 
 
 def ensure_utc(dt: datetime) -> datetime:
+    """Ensure a DB datetime is timezone-aware UTC."""
     if dt.tzinfo is None:
         return dt.replace(tzinfo=timezone.utc)
     return dt.astimezone(timezone.utc)
 
 
+def normalize_to_utc(dt: datetime, tz_name: Optional[str] = "Asia/Aden") -> datetime:
+    """Convert client-provided datetime to UTC; naive values use workspace timezone."""
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=resolve_timezone(tz_name)).astimezone(timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
 def get_workspace_today_start_utc(tz_name: str) -> datetime:
-    tz_label = (tz_name or "Asia/Aden").strip() or "Asia/Aden"
-    try:
-        tz = ZoneInfo(tz_label)
-    except Exception:
-        tz = timezone(timedelta(hours=3))  # Asia/Aden UTC+03:00 fallback
+    tz = resolve_timezone(tz_name)
     local_now = datetime.now(tz)
     local_midnight = local_now.replace(hour=0, minute=0, second=0, microsecond=0)
     return local_midnight.astimezone(timezone.utc)
 
 
-def compute_next_schedule(current: datetime, rule: str) -> Optional[datetime]:
-    base = ensure_utc(current)
-    now = datetime.now(timezone.utc)
+def compute_next_schedule(
+    current: datetime,
+    rule: str,
+    tz_name: Optional[str] = "Asia/Aden",
+) -> Optional[datetime]:
+    tz = resolve_timezone(tz_name)
+    base_local = ensure_utc(current).astimezone(tz)
+    now_local = datetime.now(tz)
+
     if rule in {"daily", "fajr_adhkar", "morning_adhkar", "evening_adhkar"}:
-        nxt = base + timedelta(days=1)
-        while nxt <= now:
-            nxt += timedelta(days=1)
-        return nxt
+        nxt_local = base_local + timedelta(days=1)
+        while nxt_local <= now_local:
+            nxt_local += timedelta(days=1)
+        return nxt_local.astimezone(timezone.utc)
+
     if rule in {"weekly", "friday_special"}:
-        nxt = base + timedelta(days=7)
-        while nxt <= now:
-            nxt += timedelta(days=7)
-        return nxt
+        nxt_local = base_local + timedelta(days=7)
+        while nxt_local <= now_local:
+            nxt_local += timedelta(days=7)
+        return nxt_local.astimezone(timezone.utc)
+
     return None
 
 
@@ -113,21 +135,24 @@ async def dispatch_to_meta(
         return False, "", str(exc)
 
 
-async def execute_schedule_item(
+async def execute_schedule_item_detailed(
     db: Session,
     schedule_id: str,
     bypass_engine_check: bool = False,
-) -> Tuple[bool, str, str]:
+) -> Tuple[bool, str, str, str]:
     schedule = db.get(PublishSchedule, schedule_id)
     if not schedule:
-        return False, "مهمة الجدولة غير موجودة", ""
+        return False, "مهمة الجدولة غير موجودة", "", "not_found"
+
+    if not bypass_engine_check and schedule.status != "pending":
+        return False, "المهمة قيد المعالجة أو تم تنفيذها مسبقاً", "", "already_claimed"
 
     workspace = db.get(Workspace, schedule.workspace_id)
     if not workspace:
-        return False, "مساحة العمل غير موجودة", ""
+        return False, "مساحة العمل غير موجودة", "", "not_found"
 
     if not bypass_engine_check and workspace.engine_status != "running":
-        return False, "محرك النشر متوقف أو في حالة إيقاف مؤقت", ""
+        return False, "محرك النشر متوقف أو في حالة إيقاف مؤقت", "", "engine_paused"
 
     today_start = get_workspace_today_start_utc(workspace.timezone)
     today_count = (
@@ -141,7 +166,7 @@ async def execute_schedule_item(
         or 0
     )
     if today_count >= workspace.daily_post_limit:
-        return False, f"تم بلوغ الحد اليومي للنشر ({workspace.daily_post_limit})", ""
+        return False, f"تم بلوغ الحد اليومي للنشر ({workspace.daily_post_limit})", "", "daily_limit"
 
     social = (
         db.query(SocialAccount)
@@ -163,7 +188,7 @@ async def execute_schedule_item(
             )
         )
         db.commit()
-        return False, "الصفحة غير متصلة بعد أو لم يُحفظ رمز الوصول الحقيقي", ""
+        return False, "الصفحة غير متصلة بعد أو لم يُحفظ رمز الوصول الحقيقي", "", "social_disconnected"
 
     content: Optional[ContentItem] = None
     if schedule.content_id:
@@ -181,7 +206,7 @@ async def execute_schedule_item(
         )
 
     if not content:
-        return False, "لا يوجد محتوى موثق متاح للنشر", ""
+        return False, "لا يوجد محتوى موثق متاح للنشر", "", "no_content"
 
     now = datetime.now(timezone.utc)
     if content.verification_status != "verified":
@@ -197,7 +222,7 @@ async def execute_schedule_item(
             )
         )
         db.commit()
-        return False, "ممنوع النشر: المحتوى غير موثق شرعياً", ""
+        return False, "ممنوع النشر: المحتوى غير موثق شرعياً", "", "unverified_content"
 
     image_url = ""
     if schedule.card_design_id:
@@ -205,16 +230,37 @@ async def execute_schedule_item(
         if card and card.rendered_image_url:
             image_url = card.rendered_image_url
 
-    schedule.status = "processing"
-    db.commit()
+    # Atomically claim pending schedule so concurrent ticks/workers cannot double-publish
+    if not bypass_engine_check:
+        claimed = (
+            db.query(PublishSchedule)
+            .filter(PublishSchedule.id == schedule.id, PublishSchedule.status == "pending")
+            .update({"status": "processing"}, synchronize_session=False)
+        )
+        db.commit()
+        if claimed == 0:
+            return False, "المهمة قيد المعالجة بالفعل", "", "already_claimed"
+        db.refresh(schedule)
+    else:
+        schedule.status = "processing"
+        db.commit()
 
-    message = format_post_message(content, workspace.dedication_note)
-    ok, post_id, error_msg = await dispatch_to_meta(social, message, image_url)
+    ok = False
+    post_id = ""
+    error_msg = ""
+    try:
+        message = format_post_message(content, workspace.dedication_note)
+        ok, post_id, error_msg = await dispatch_to_meta(social, message, image_url)
+    except Exception as exc:
+        logger.exception("Unexpected error publishing schedule %s: %s", schedule.id, exc)
+        ok = False
+        error_msg = str(exc) or "حدث خطأ غير متوقع أثناء الإرسال إلى Meta"
 
+    finish_time = datetime.now(timezone.utc)
     if ok:
         schedule.status = "published"
         content.publish_count += 1
-        content.last_published_at = now
+        content.last_published_at = finish_time
         db.add(
             PublishLog(
                 workspace_id=workspace.id,
@@ -222,24 +268,36 @@ async def execute_schedule_item(
                 social_account_id=social.id,
                 platform_post_id=post_id,
                 status="success",
-                published_at=now,
+                published_at=finish_time,
             )
         )
-        next_run = compute_next_schedule(schedule.scheduled_for, schedule.recurrence_rule)
+        next_run = compute_next_schedule(schedule.scheduled_for, schedule.recurrence_rule, workspace.timezone)
         if next_run:
-            db.add(
-                PublishSchedule(
-                    workspace_id=workspace.id,
-                    content_id=None,
-                    social_account_id=social.id,
-                    scheduled_for=next_run,
-                    recurrence_rule=schedule.recurrence_rule,
-                    status="pending",
+            duplicate_pending = (
+                db.query(PublishSchedule.id)
+                .filter(
+                    PublishSchedule.workspace_id == workspace.id,
+                    PublishSchedule.social_account_id == social.id,
+                    PublishSchedule.recurrence_rule == schedule.recurrence_rule,
+                    PublishSchedule.scheduled_for == next_run,
+                    PublishSchedule.status == "pending",
                 )
+                .first()
             )
+            if not duplicate_pending:
+                db.add(
+                    PublishSchedule(
+                        workspace_id=workspace.id,
+                        content_id=None,
+                        social_account_id=social.id,
+                        scheduled_for=next_run,
+                        recurrence_rule=schedule.recurrence_rule,
+                        status="pending",
+                    )
+                )
         db.commit()
         logger.info("Published schedule %s to page %s (post_id=%s)", schedule.id, social.page_id, post_id)
-        return True, "تم النشر بنجاح", post_id
+        return True, "تم النشر بنجاح", post_id, "published"
 
     schedule.status = "failed"
     schedule.retry_count += 1
@@ -250,44 +308,82 @@ async def execute_schedule_item(
             social_account_id=social.id,
             status="failed",
             error_message=error_msg,
-            published_at=now,
+            published_at=finish_time,
         )
     )
     db.commit()
     logger.warning("Failed schedule %s for page %s: %s", schedule.id, social.page_id, error_msg)
-    return False, error_msg, ""
+    return False, error_msg, "", "failed"
+
+
+async def execute_schedule_item(
+    db: Session,
+    schedule_id: str,
+    bypass_engine_check: bool = False,
+) -> Tuple[bool, str, str]:
+    ok, msg, post_id, _ = await execute_schedule_item_detailed(
+        db,
+        schedule_id,
+        bypass_engine_check=bypass_engine_check,
+    )
+    return ok, msg, post_id
 
 
 async def run_due_schedules_tick(db: Session, workspace_id: Optional[str] = None) -> Dict[str, int]:
-    now = datetime.now(timezone.utc)
-    query = (
-        db.query(PublishSchedule)
-        .join(Workspace, Workspace.id == PublishSchedule.workspace_id)
-        .filter(
-            PublishSchedule.status == "pending",
-            Workspace.engine_status == "running",
+    async with _TICK_LOCK:
+        now = datetime.now(timezone.utc)
+        query = (
+            db.query(PublishSchedule, Workspace)
+            .join(Workspace, Workspace.id == PublishSchedule.workspace_id)
+            .filter(
+                PublishSchedule.status == "pending",
+                Workspace.engine_status == "running",
+            )
         )
-    )
-    if workspace_id:
-        query = query.filter(PublishSchedule.workspace_id == workspace_id)
+        if workspace_id:
+            query = query.filter(PublishSchedule.workspace_id == workspace_id)
 
-    candidates = query.order_by(asc(PublishSchedule.scheduled_for)).limit(25).all()
-    due_ids = [row.id for row in candidates if ensure_utc(row.scheduled_for) <= now][:10]
+        candidates = query.order_by(asc(PublishSchedule.scheduled_for)).limit(100).all()
+        due_rows = [(sched.id, ws.id) for sched, ws in candidates if ensure_utc(sched.scheduled_for) <= now]
 
-    published = 0
-    failed = 0
-    for sched_id in due_ids:
-        ok, _, _ = await execute_schedule_item(db, sched_id, bypass_engine_check=False)
-        if ok:
-            published += 1
-        else:
-            failed += 1
+        published = 0
+        failed = 0
+        skipped_daily_limit = 0
+        processed = 0
+        exhausted_workspaces: Set[str] = set()
 
-    if due_ids:
-        logger.info(
-            "Scheduler tick processed=%d published=%d failed=%d",
-            len(due_ids),
-            published,
-            failed,
-        )
-    return {"processed": len(due_ids), "published": published, "failed": failed}
+        for sched_id, ws_id in due_rows:
+            if processed >= 20:
+                break
+            if ws_id in exhausted_workspaces:
+                skipped_daily_limit += 1
+                continue
+
+            ok, _, _, code = await execute_schedule_item_detailed(db, sched_id, bypass_engine_check=False)
+            if code == "daily_limit":
+                exhausted_workspaces.add(ws_id)
+                skipped_daily_limit += 1
+                continue
+            if code == "already_claimed":
+                continue
+
+            processed += 1
+            if ok:
+                published += 1
+            else:
+                failed += 1
+
+        if processed > 0 or skipped_daily_limit > 0:
+            logger.info(
+                "Scheduler tick processed=%d published=%d failed=%d skipped_daily_limit=%d",
+                processed,
+                published,
+                failed,
+                skipped_daily_limit,
+            )
+        return {
+            "processed": processed,
+            "published": published,
+            "failed": failed,
+            "skipped_daily_limit": skipped_daily_limit,
+        }
