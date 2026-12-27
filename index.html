@@ -8,13 +8,32 @@
       name="description"
       content="منصة نشر محتوى إيماني آلي متعدد المساحات كصدقة جارية، مع التدقيق الشرعي وتصميم البطاقات الدعوية والجدولة الذكية."
     />
+    <meta name="theme-color" content="#020c1b" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="apple-mobile-web-app-title" content="أثر طيب" />
+
+    <link rel="icon" type="image/png" href="athar-ai.png" />
+    <link rel="apple-touch-icon" href="icons/athar-ai-maskable-192.png" />
+    <link rel="manifest" href="manifest.json" />
+
     <meta property="og:title" content="ATHAR AI | أثر — اجعل الخير أثراً لا ينقطع" />
     <meta
       property="og:description"
       content="منصة نشر محتوى إيماني آلي متعدد المساحات كصدقة جارية، مع التدقيق الشرعي وتصميم البطاقات الدعوية والجدولة الذكية."
     />
     <meta property="og:type" content="website" />
+    <meta
+      property="og:image"
+      content="https://alhjwrywdah86-ship-it.github.io/ATHAR-AI/athar-ai.png"
+    />
     <meta name="twitter:card" content="summary_large_image" />
+    <meta
+      name="twitter:image"
+      content="https://alhjwrywdah86-ship-it.github.io/ATHAR-AI/athar-ai.png"
+    />
+
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link
@@ -25,5 +44,13 @@
   <body class="bg-[#f5f7f6] text-slate-900 antialiased">
     <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>
+    <script>
+      if ('serviceWorker' in navigator) {
+        window.addEventListener('load', () => {
+          navigator.serviceWorker.register('/ATHAR-AI/sw.js').catch(() => {});
+        });
+      }
+    </script>
   </body>
 </html>
+
