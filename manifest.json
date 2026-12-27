@@ -1,0 +1,64 @@
+{
+  "name": "أثر طيب - ATHAR AI",
+  "short_name": "أثر طيب",
+  "description": "اجعل الخير أثراً لا ينقطع",
+  "lang": "ar",
+  "dir": "rtl",
+  "start_url": "/ATHAR-AI/",
+  "scope": "/ATHAR-AI/",
+  "display": "standalone",
+  "background_color": "#020c1b",
+  "theme_color": "#020c1b",
+  "icons": [
+    {
+      "src": "icons/athar-ai-icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "icons/athar-ai-icon-512.jpg",
+      "sizes": "512x512",
+      "type": "image/jpeg",
+      "purpose": "any"
+    },
+    {
+      "src": "icons/athar-ai-maskable-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "maskable"
+    },
+    {
+      "src": "icons/athar-ai-maskable-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
+  ]
+}
+```[cite: 1, 2, 3, 4]
+
+---
+
+### 3. إنشاء ملف `sw.js` (Service Worker)
+أنشئ ملفاً باسم `sw.js` في جذر المستودع لتفعيل متطلب العمل دون اتصال لدى **PWABuilder**:
+
+```javascript
+const CACHE_NAME = 'athar-ai-v1';
+const ASSETS = [
+  '/ATHAR-AI/',
+  '/ATHAR-AI/index.html',
+  '/ATHAR-AI/manifest.json'
+];
+
+self.addEventListener('install', (event) => {
+  event.waitUntil(
+    caches.open(CACHE_NAME).then((cache) => cache.addAll(ASSETS))
+  );
+});
+
+self.addEventListener('fetch', (event) => {
+  event.respondWith(
+    fetch(event.request).catch(() => caches.match(event.request))
+  );
+});
