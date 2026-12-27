@@ -36,10 +36,3 @@
     }
   ]
 }
-```[cite: 1, 2, 3, 4]
-
-<ElicitationsGroup message="بعد رفع الأيقونات وتحديث الملف:">
-  <Elicitation label="انتهيت، سأفحص في PWABuilder" query="رفعت الأيقونات الأربع وحدّثت manifest.json، ماذا أفعل الآن داخل PWABuilder؟"/>
-  <Elicitation label="ظهر تحذير على صيغة jpg" query="ظهر تحذير في PWABuilder بسبب ملف athar-ai-icon-512.jpg، كيف أجعله يقبلها؟"/>
-  <Elicitation label="الأيقونات لا تظهر (خطأ 404)" query="بعد الفحص في PWABuilder ظهرت الأيقونات غير مقروءة، كيف أتأكد من مسارها الصحيح؟"/>
-</ElicitationsGroup>
