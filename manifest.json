@@ -38,27 +38,8 @@
 }
 ```[cite: 1, 2, 3, 4]
 
----
-
-### 3. إنشاء ملف `sw.js` (Service Worker)
-أنشئ ملفاً باسم `sw.js` في جذر المستودع لتفعيل متطلب العمل دون اتصال لدى **PWABuilder**:
-
-```javascript
-const CACHE_NAME = 'athar-ai-v1';
-const ASSETS = [
-  '/ATHAR-AI/',
-  '/ATHAR-AI/index.html',
-  '/ATHAR-AI/manifest.json'
-];
-
-self.addEventListener('install', (event) => {
-  event.waitUntil(
-    caches.open(CACHE_NAME).then((cache) => cache.addAll(ASSETS))
-  );
-});
-
-self.addEventListener('fetch', (event) => {
-  event.respondWith(
-    fetch(event.request).catch(() => caches.match(event.request))
-  );
-});
+<ElicitationsGroup message="بعد رفع الأيقونات وتحديث الملف:">
+  <Elicitation label="انتهيت، سأفحص في PWABuilder" query="رفعت الأيقونات الأربع وحدّثت manifest.json، ماذا أفعل الآن داخل PWABuilder؟"/>
+  <Elicitation label="ظهر تحذير على صيغة jpg" query="ظهر تحذير في PWABuilder بسبب ملف athar-ai-icon-512.jpg، كيف أجعله يقبلها؟"/>
+  <Elicitation label="الأيقونات لا تظهر (خطأ 404)" query="بعد الفحص في PWABuilder ظهرت الأيقونات غير مقروءة، كيف أتأكد من مسارها الصحيح؟"/>
+</ElicitationsGroup>
