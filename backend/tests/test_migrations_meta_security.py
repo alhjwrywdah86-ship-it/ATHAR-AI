@@ -192,3 +192,69 @@ def test_oauth_callback_rejects_expired_or_replayed_state(state_mode):
             assert exc.value.status_code == 400
     finally:
         engine.dispose()
+
+
+def test_workspace_creation_is_capped_at_five_without_mutating_existing_workspace():
+    engine = create_engine("sqlite:///:memory:")
+    Base.metadata.create_all(engine)
+    factory = sessionmaker(bind=engine, expire_on_commit=False)
+    try:
+        with factory() as db:
+            owner = User(full_name="Workspace Owner", email="workspace-owner@example.test", password_hash="test")
+            db.add(owner)
+            db.flush()
+            workspaces = [Workspace(owner_user_id=owner.id, name=f"Workspace {i}") for i in range(5)]
+            db.add_all(workspaces)
+            db.commit()
+            original = db.get(Workspace, workspaces[0].id)
+            before = (original.name, original.engine_status, original.daily_post_limit)
+            with pytest.raises(HTTPException) as exc:
+                routes.create_workspace(routes.WorkspaceCreateRequest(name="Sixth workspace"), owner, db)
+            assert exc.value.status_code == 409
+            db.refresh(original)
+            assert (original.name, original.engine_status, original.daily_post_limit) == before
+            assert db.query(Workspace).filter(Workspace.owner_user_id == owner.id).count() == 5
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_facebook_page_cannot_be_assigned_to_two_workspaces_of_same_owner(monkeypatch):
+    engine = create_engine("sqlite:///:memory:")
+    Base.metadata.create_all(engine)
+    factory = sessionmaker(bind=engine, expire_on_commit=False)
+    try:
+        with factory() as db:
+            owner = User(full_name="Page Isolation", email="page-isolation@example.test", password_hash="test")
+            db.add(owner)
+            db.flush()
+            first = Workspace(owner_user_id=owner.id, name="First")
+            second = Workspace(owner_user_id=owner.id, name="Second")
+            db.add_all([first, second])
+            db.flush()
+            db.add(MetaUserConnection(
+                owner_user_id=owner.id, meta_user_id="meta-user",
+                encrypted_user_access_token="central-encrypted",
+                granted_scopes="pages_show_list,pages_read_engagement,pages_manage_posts",
+            ))
+            db.add(SocialAccount(
+                workspace_id=first.id, platform="facebook", page_id="123456789",
+                page_name="First Page", encrypted_access_token="encrypted:first",
+                connection_status="connected",
+            ))
+            db.commit()
+
+            async def fake_pages(_connection):
+                return [{"id": "123456789", "name": "First Page",
+                         "access_token": "PAGE_TOKEN_DUPLICATE_TEST", "tasks": ["CREATE_CONTENT"]}]
+
+            monkeypatch.setattr(routes, "_load_meta_pages", fake_pages)
+            with pytest.raises(HTTPException) as exc:
+                await routes.meta_import_pages(routes.MetaPagesImportRequest(page_ids=["123456789"]), second, owner, db)
+            assert exc.value.status_code == 409
+            rows = db.query(SocialAccount).all()
+            assert len(rows) == 1
+            assert rows[0].workspace_id == first.id
+            assert rows[0].encrypted_access_token == "encrypted:first"
+    finally:
+        engine.dispose()
