@@ -43,7 +43,9 @@ async def scheduled_tick_job() -> None:
     except asyncio.CancelledError:
         raise
     except Exception as exc:
-        logger.exception("ATHAR ENGINE scheduled tick error: %s", exc)
+        # Provider exceptions can contain request URLs or query parameters.
+        # Do not log exception text or traceback in production scheduler paths.
+        logger.error("ATHAR ENGINE scheduled tick failed (error_type=%s)", type(exc).__name__)
 
 
 async def fallback_scheduler_worker() -> None:
