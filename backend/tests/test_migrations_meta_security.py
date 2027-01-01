@@ -11,7 +11,11 @@ from alembic.config import Config
 from sqlalchemy import create_engine, inspect, text
 from sqlalchemy.orm import sessionmaker
 
-from app.db.models import Base, MetaOAuthState, MetaUserConnection, SocialAccount, User, Workspace
+from app.db.models import (
+    Base, MetaOAuthState, MetaUserConnection, PublishLog, PublishQuota,
+    PublishSchedule, SocialAccount, User, Workspace,
+)
+from app.services.publisher import reserve_daily_publish_quota, recover_stale_processing_schedules
 import app.api.routes as routes
 
 
@@ -256,5 +260,79 @@ async def test_facebook_page_cannot_be_assigned_to_two_workspaces_of_same_owner(
             assert len(rows) == 1
             assert rows[0].workspace_id == first.id
             assert rows[0].encrypted_access_token == "encrypted:first"
+    finally:
+        engine.dispose()
+
+
+def test_daily_publish_quota_is_independent_per_workspace_and_enforced_atomically():
+    engine = create_engine("sqlite:///:memory:")
+    Base.metadata.create_all(engine)
+    factory = sessionmaker(bind=engine, expire_on_commit=False)
+    try:
+        with factory() as db:
+            owner = User(full_name="Quota Owner", email="quota-owner@example.test", password_hash="test")
+            db.add(owner)
+            db.flush()
+            first = Workspace(owner_user_id=owner.id, name="Quota A", daily_post_limit=1)
+            second = Workspace(owner_user_id=owner.id, name="Quota B", daily_post_limit=1)
+            db.add_all([first, second])
+            db.commit()
+
+            first_reservation = reserve_daily_publish_quota(db, first)
+            assert first_reservation
+            assert reserve_daily_publish_quota(db, first) is None
+            second_reservation = reserve_daily_publish_quota(db, second)
+            assert second_reservation
+
+            quotas = db.query(PublishQuota).all()
+            assert len(quotas) == 2
+            counts = {row.workspace_id: row.reserved_count for row in quotas}
+            assert counts == {first.id: 1, second.id: 1}
+    finally:
+        engine.dispose()
+
+
+def test_stale_processing_is_quarantined_without_releasing_reserved_quota():
+    engine = create_engine("sqlite:///:memory:")
+    Base.metadata.create_all(engine)
+    factory = sessionmaker(bind=engine, expire_on_commit=False)
+    try:
+        with factory() as db:
+            owner = User(full_name="Recovery Owner", email="recovery-owner@example.test", password_hash="test")
+            db.add(owner)
+            db.flush()
+            workspace = Workspace(owner_user_id=owner.id, name="Recovery", daily_post_limit=3)
+            db.add(workspace)
+            db.flush()
+            social = SocialAccount(
+                workspace_id=workspace.id, platform="facebook", page_id="555555555",
+                page_name="Recovery Page", encrypted_access_token="encrypted:test",
+                connection_status="connected",
+            )
+            db.add(social)
+            db.flush()
+            quota_date = datetime.now(timezone.utc).date().isoformat()
+            quota = PublishQuota(workspace_id=workspace.id, quota_date=quota_date, reserved_count=1)
+            db.add(quota)
+            db.flush()
+            schedule = PublishSchedule(
+                workspace_id=workspace.id, social_account_id=social.id,
+                scheduled_for=datetime.now(timezone.utc) - timedelta(hours=2),
+                recurrence_rule="once", status="processing",
+                processing_started_at=datetime.now(timezone.utc) - timedelta(hours=1),
+                quota_date=quota_date,
+            )
+            db.add(schedule)
+            db.commit()
+
+            assert recover_stale_processing_schedules(db, stale_after_seconds=60, workspace_id=workspace.id) == 1
+            db.refresh(schedule)
+            db.refresh(quota)
+            assert schedule.status == "uncertain"
+            assert schedule.processing_started_at is None
+            assert quota.reserved_count == 1
+            assert db.query(PublishLog).filter(PublishLog.schedule_id == schedule.id).count() == 1
+            assert recover_stale_processing_schedules(db, stale_after_seconds=60, workspace_id=workspace.id) == 0
+            assert db.query(PublishLog).filter(PublishLog.schedule_id == schedule.id).count() == 1
     finally:
         engine.dispose()
