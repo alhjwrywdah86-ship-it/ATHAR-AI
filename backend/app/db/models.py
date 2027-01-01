@@ -6,9 +6,12 @@ from sqlalchemy import (
     DateTime,
     ForeignKey,
     Integer,
+    Index,
     String,
     Text,
     UniqueConstraint,
+    func,
+    text,
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
@@ -166,6 +169,23 @@ class PublishSchedule(Base):
     processing_started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     quota_date: Mapped[str | None] = mapped_column(String(10), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+
+
+# Database-enforced idempotency: only one active task may represent the same
+# workspace/page/content/design/time/rule tuple. COALESCE makes NULL content or
+# design values participate in uniqueness on both PostgreSQL and SQLite.
+Index(
+    "uq_publish_schedule_active_dedupe",
+    PublishSchedule.workspace_id,
+    PublishSchedule.social_account_id,
+    func.coalesce(PublishSchedule.content_id, ""),
+    func.coalesce(PublishSchedule.card_design_id, ""),
+    PublishSchedule.scheduled_for,
+    PublishSchedule.recurrence_rule,
+    unique=True,
+    sqlite_where=text("status IN ('pending', 'processing')"),
+    postgresql_where=text("status IN ('pending', 'processing')"),
+)
 
 
 class PublishQuota(Base):
