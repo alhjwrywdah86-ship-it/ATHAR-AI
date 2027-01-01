@@ -953,6 +953,7 @@ def meta_oauth_authorization_url(user: User = Depends(get_current_user), db: Ses
     return response
 
 
+@router.get("/meta/oauth/url")
 @router.get("/meta/oauth/start")
 def meta_oauth_start(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     settings = get_settings()
@@ -973,7 +974,19 @@ def meta_oauth_start(user: User = Depends(get_current_user), db: Session = Depen
         "response_type": "code",
         "scope": "pages_show_list,pages_read_engagement,pages_manage_posts",
     })
-    return RedirectResponse(f"https://www.facebook.com/{settings.META_GRAPH_API_VERSION}/dialog/oauth?{query}", status_code=302)
+    authorization_url = f"https://www.facebook.com/{settings.META_GRAPH_API_VERSION}/dialog/oauth?{query}"
+    response = JSONResponse({"authorization_url": authorization_url})
+    is_production = str(settings.ENVIRONMENT).lower() == "production"
+    response.set_cookie(
+        key="athar_meta_oauth_state",
+        value=raw_state,
+        max_age=600,
+        httponly=True,
+        secure=is_production,
+        samesite="none" if is_production else "lax",
+        path="/api/v1/meta/oauth",
+    )
+    return response
 
 
 @router.get("/meta/oauth/callback")
