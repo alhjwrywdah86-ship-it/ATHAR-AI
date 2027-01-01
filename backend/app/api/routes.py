@@ -980,7 +980,7 @@ async def meta_oauth_callback(
     settings = get_settings()
     frontend = settings.META_OAUTH_FRONTEND_URL.rstrip("/") + "/"
     if error:
-        response = RedirectResponse(frontend + "?" + urlencode({"meta_oauth": "error", "reason": error_description or error}))
+        response = RedirectResponse(frontend + "?" + urlencode({"meta_oauth": "error", "reason": "access_denied"}))
         response.delete_cookie("athar_meta_oauth_state", path="/api/v1/meta/oauth")
         return response
     if not code or not state:
@@ -1076,8 +1076,8 @@ async def _load_meta_pages(connection: MetaUserConnection) -> list[dict]:
             response = await client.get(url, params=params)
             data = response.json()
             if response.status_code >= 400 or "error" in data:
-                message = data.get("error", {}).get("message", f"Meta HTTP {response.status_code}")
-                raise HTTPException(status_code=502, detail=f"تعذر جلب صفحات Facebook: {message}")
+                        # Never relay provider-controlled error text: it may contain request details.
+                raise HTTPException(status_code=502, detail="تعذر جلب صفحات Facebook؛ تحقق من صلاحيات الربط وحاول مجدداً")
             pages.extend(data.get("data", []))
             next_url = (data.get("paging") or {}).get("next")
             if not next_url:
