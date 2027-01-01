@@ -11,6 +11,7 @@ class Settings(BaseSettings):
     )
 
     APP_NAME: str = "ATHAR AI | أثر"
+    ENVIRONMENT: str = "development"  # development | production
     DATABASE_URL: str = "sqlite:///./athar_local.db"
 
     JWT_SECRET_KEY: str = ""

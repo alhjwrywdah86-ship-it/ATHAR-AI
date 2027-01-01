@@ -17,6 +17,7 @@ except ImportError:  # Fallback if APScheduler is not installed in minimal local
 from app.api.routes import router
 from app.core.config import get_settings
 from app.db.database import SessionLocal, init_db
+from app.core.security import validate_runtime_security
 from app.services.publisher import run_due_schedules_tick
 
 logging.basicConfig(
@@ -56,6 +57,7 @@ async def fallback_scheduler_worker() -> None:
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     global _apscheduler, _fallback_task
+    validate_runtime_security()
     init_db()
 
     if AsyncIOScheduler is not None and IntervalTrigger is not None:

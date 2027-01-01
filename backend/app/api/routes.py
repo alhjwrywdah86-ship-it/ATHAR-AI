@@ -222,13 +222,14 @@ async def cron_tick(
 ):
     settings = get_settings()
     expected_key = (settings.CRON_SECRET_KEY or "").strip()
-    if expected_key:
-        header_key = (request.headers.get("X-Cron-Key") or "").strip()
-        auth_header = (request.headers.get("Authorization") or "").strip()
-        bearer_key = auth_header[7:].strip() if auth_header.lower().startswith("bearer ") else ""
-        provided = (key or "").strip() or header_key or bearer_key
-        if not provided or not secrets.compare_digest(provided, expected_key):
-            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="مفتاح التشغيل الآلي غير صالح")
+    if len(expected_key) < 32:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="التشغيل الآلي غير مهيأ: يجب ضبط CRON_SECRET_KEY قوي في إعدادات الخادم")
+    header_key = (request.headers.get("X-Cron-Key") or "").strip()
+    auth_header = (request.headers.get("Authorization") or "").strip()
+    bearer_key = auth_header[7:].strip() if auth_header.lower().startswith("bearer ") else ""
+    provided = header_key or bearer_key
+    if not provided or not secrets.compare_digest(provided, expected_key):
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="مفتاح التشغيل الآلي غير صالح")
 
     summary = await run_due_schedules_tick(db)
     return {
