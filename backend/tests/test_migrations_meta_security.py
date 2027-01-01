@@ -619,6 +619,8 @@ async def test_meta_refresh_validates_and_rotates_five_linked_page_tokens_atomic
             return self.payload
 
     class FakeClient:
+        def __init__(self, *args, **kwargs):
+            pass
         async def __aenter__(self):
             return self
         async def __aexit__(self, *args):
