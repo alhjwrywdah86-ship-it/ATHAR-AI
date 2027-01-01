@@ -644,6 +644,9 @@ async def test_meta_refresh_validates_and_rotates_five_linked_page_tokens_atomic
         ]
 
     monkeypatch.setattr(routes.httpx, "AsyncClient", FakeClient)
+    monkeypatch.setattr(routes, "get_settings", lambda: SimpleNamespace(
+        META_APP_ID="test-app", META_APP_SECRET="test-secret", META_GRAPH_API_VERSION="v27.0"
+    ))
     monkeypatch.setattr(routes, "_debug_meta_token", fake_debug)
     monkeypatch.setattr(routes, "_load_meta_pages", fake_pages)
 
@@ -724,6 +727,9 @@ async def test_meta_refresh_failure_keeps_all_old_page_tokens_unchanged(monkeypa
                  "tasks": ["CREATE_CONTENT"]}]
 
     monkeypatch.setattr(routes.httpx, "AsyncClient", FakeClient)
+    monkeypatch.setattr(routes, "get_settings", lambda: SimpleNamespace(
+        META_APP_ID="test-app", META_APP_SECRET="test-secret", META_GRAPH_API_VERSION="v27.0"
+    ))
     monkeypatch.setattr(routes, "_debug_meta_token", fake_debug)
     monkeypatch.setattr(routes, "_load_meta_pages", incomplete_pages)
 
