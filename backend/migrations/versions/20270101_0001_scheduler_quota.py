@@ -87,42 +87,12 @@ def upgrade():
 
 
 def downgrade():
-    bind = op.get_bind()
-    tables = set(inspect(bind).get_table_names())
-    if "meta_oauth_states" in tables:
-        op.drop_index("ix_meta_oauth_states_owner_user_id", table_name="meta_oauth_states")
-        op.drop_index("ix_meta_oauth_states_state_hash", table_name="meta_oauth_states")
-        op.drop_table("meta_oauth_states")
-    if "meta_user_connections" in tables:
-        op.drop_index("ix_meta_user_connections_owner_user_id", table_name="meta_user_connections")
-        op.drop_table("meta_user_connections")
-    if "publish_quotas" in tables:
-        op.drop_index("ix_publish_quotas_workspace_id", table_name="publish_quotas")
-        op.drop_table("publish_quotas")
-    if "publish_schedule" in tables:
-        cols = {c["name"] for c in inspect(bind).get_columns("publish_schedule")}
-        checks = {c.get("name") for c in inspect(bind).get_check_constraints("publish_schedule")}
-        with op.batch_alter_table("publish_schedule") as batch:
-            if "ck_sched_status" in checks:
-                batch.drop_constraint("ck_sched_status", type_="check")
-            if "ck_sched_recurrence" in checks:
-                batch.drop_constraint("ck_sched_recurrence", type_="check")
-            batch.create_check_constraint(
-                "ck_sched_status",
-                "status IN ('pending', 'processing', 'published', 'failed', 'cancelled')",
-            )
-            batch.create_check_constraint(
-                "ck_sched_recurrence",
-                "recurrence_rule IN ('once', 'daily', 'weekly', 'fajr_adhkar', 'morning_adhkar', 'evening_adhkar', 'friday_special')",
-            )
-            if "quota_date" in cols:
-                batch.drop_column("quota_date")
-            if "processing_started_at" in cols:
-                batch.drop_column("processing_started_at")
-    if "workspaces" in tables:
-        cols = {c["name"] for c in inspect(bind).get_columns("workspaces")}
-        with op.batch_alter_table("workspaces") as batch:
-            if "contact_email" in cols:
-                batch.drop_column("contact_email")
-            if "deceased_name" in cols:
-                batch.drop_column("deceased_name")
+    # This migration may run after create_all() has bootstrapped a legacy
+    # database. We cannot reliably distinguish columns/tables that predated
+    # this revision from objects introduced here. A destructive downgrade
+    # could therefore remove live application data or required columns.
+    # Keep this schema revision forward-only; use a reviewed backup/restore
+    # procedure for rollback instead of dropping application tables.
+    raise RuntimeError(
+        "ATHAR schema migration is forward-only; restore a verified database backup to roll back."
+    )
