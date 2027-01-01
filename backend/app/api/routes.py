@@ -343,6 +343,10 @@ def create_workspace(
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
+    owned_count = db.query(func.count(Workspace.id)).filter(Workspace.owner_user_id == user.id).scalar() or 0
+    if owned_count >= 5:
+        raise HTTPException(status_code=409, detail="الحد الأقصى خمس مساحات عمل للحساب الواحد")
+
     clean_name = (payload.name or "").strip()
     if len(clean_name) < 2 or len(clean_name) > 180:
         raise HTTPException(status_code=422, detail="يرجى إدخال اسم المساحة (من حرفين إلى 180 حرفاً)")
@@ -1115,6 +1119,23 @@ async def meta_import_pages(
     available = {str(p.get("id")): p for p in pages if p.get("id")}
     if requested - set(available):
         raise HTTPException(status_code=403, detail="بعض الصفحات غير متاحة للحساب الشخصي المرتبط")
+
+    conflicts = (
+        db.query(SocialAccount.page_id)
+        .join(Workspace, Workspace.id == SocialAccount.workspace_id)
+        .filter(
+            Workspace.owner_user_id == user.id,
+            SocialAccount.platform == "facebook",
+            SocialAccount.page_id.in_(requested),
+            SocialAccount.workspace_id != ws.id,
+        )
+        .all()
+    )
+    if conflicts:
+        raise HTTPException(
+            status_code=409,
+            detail="بعض الصفحات مرتبطة بالفعل بمساحة أخرى؛ استخدم صفحة مستقلة لكل مساحة",
+        )
     result = []
     for page_id in sorted(requested):
         page = available[page_id]
@@ -1157,6 +1178,27 @@ def normalize_page_id(raw_page_id: str) -> str:
 
 def normalize_access_token(raw_token: str) -> str:
     return re.sub(r"\s+", "", raw_token or "").strip()
+
+
+def ensure_page_not_assigned_elsewhere(
+    db: Session, owner_user_id: str, workspace_id: str, platform: str, page_id: str
+) -> None:
+    conflict = (
+        db.query(SocialAccount.id)
+        .join(Workspace, Workspace.id == SocialAccount.workspace_id)
+        .filter(
+            Workspace.owner_user_id == owner_user_id,
+            SocialAccount.workspace_id != workspace_id,
+            SocialAccount.platform == platform,
+            SocialAccount.page_id == page_id,
+        )
+        .first()
+    )
+    if conflict:
+        raise HTTPException(
+            status_code=409,
+            detail="هذه الصفحة مرتبطة بالفعل بمساحة أخرى؛ يجب تخصيص صفحة مستقلة لكل مساحة",
+        )
 
 
 def serialize_social_account(row: SocialAccount, hint_override: Optional[str] = None, is_sim_override: Optional[bool] = None) -> dict:
@@ -1223,6 +1265,7 @@ def connect_social_account(
             detail="يرجى إدخال رمز الوصول الممدد (Extended Page Access Token) الصحيح وغير الفارغ",
         )
 
+    ensure_page_not_assigned_elsewhere(db, ws.owner_user_id, ws.id, clean_platform, clean_page_id)
     is_sim = clean_token.startswith(("MOCK_", "TEST_", "DEMO_"))
     hint = mask_token_hint(clean_token)
     encrypted = encrypt_social_token(clean_token)
