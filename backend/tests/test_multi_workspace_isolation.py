@@ -228,3 +228,98 @@ def test_meta_oauth_state_and_central_connection_tables_exist(db):
 
     assert db.query(MetaOAuthState).filter_by(owner_user_id=owner.id).count() == 1
     assert db.query(MetaUserConnection).filter_by(owner_user_id=owner.id).count() == 1
+
+@pytest.mark.asyncio
+async def test_definite_meta_rejection_releases_daily_quota(db, monkeypatch):
+    import app.services.publisher as publisher
+
+    owner = make_user(db, "reject-quota@example.test")
+    workspace = make_workspace(db, owner, "Reject quota")
+    social = SocialAccount(
+        workspace_id=workspace.id,
+        platform="facebook",
+        page_id="111222333",
+        page_name="Reject test page",
+        encrypted_access_token="unused",
+        connection_status="connected",
+    )
+    content = ContentItem(
+        workspace_id=workspace.id,
+        category="general",
+        title="Verified content",
+        body_text="A sufficiently long verified test body.",
+        verification_status="verified",
+    )
+    db.add_all([social, content])
+    db.flush()
+    schedule = PublishSchedule(
+        workspace_id=workspace.id,
+        content_id=content.id,
+        social_account_id=social.id,
+        scheduled_for=datetime.now(timezone.utc) - timedelta(minutes=1),
+        recurrence_rule="once",
+        status="pending",
+    )
+    db.add(schedule)
+    db.commit()
+
+    async def rejected(*args, **kwargs):
+        return False, "", "META_REJECTED: permission denied"
+
+    monkeypatch.setattr(publisher, "dispatch_to_meta", rejected)
+    ok, _, _, code = await publisher.execute_schedule_item_detailed(db, schedule.id)
+
+    db.refresh(schedule)
+    quota = db.query(PublishQuota).filter_by(workspace_id=workspace.id).one()
+    assert not ok
+    assert code == "failed"
+    assert schedule.status == "failed"
+    assert quota.reserved_count == 0
+
+
+@pytest.mark.asyncio
+async def test_ambiguous_meta_result_keeps_daily_quota_reserved(db, monkeypatch):
+    import app.services.publisher as publisher
+
+    owner = make_user(db, "uncertain-quota@example.test")
+    workspace = make_workspace(db, owner, "Uncertain quota")
+    social = SocialAccount(
+        workspace_id=workspace.id,
+        platform="facebook",
+        page_id="444555666",
+        page_name="Uncertain test page",
+        encrypted_access_token="unused",
+        connection_status="connected",
+    )
+    content = ContentItem(
+        workspace_id=workspace.id,
+        category="general",
+        title="Verified content",
+        body_text="A sufficiently long verified test body.",
+        verification_status="verified",
+    )
+    db.add_all([social, content])
+    db.flush()
+    schedule = PublishSchedule(
+        workspace_id=workspace.id,
+        content_id=content.id,
+        social_account_id=social.id,
+        scheduled_for=datetime.now(timezone.utc) - timedelta(minutes=1),
+        recurrence_rule="once",
+        status="pending",
+    )
+    db.add(schedule)
+    db.commit()
+
+    async def uncertain(*args, **kwargs):
+        return False, "", "META_UNCERTAIN: request timed out"
+
+    monkeypatch.setattr(publisher, "dispatch_to_meta", uncertain)
+    ok, _, _, code = await publisher.execute_schedule_item_detailed(db, schedule.id)
+
+    db.refresh(schedule)
+    quota = db.query(PublishQuota).filter_by(workspace_id=workspace.id).one()
+    assert not ok
+    assert code == "uncertain"
+    assert schedule.status == "uncertain"
+    assert quota.reserved_count == 1
