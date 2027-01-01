@@ -28,6 +28,8 @@ def upgrade():
         with op.batch_alter_table("publish_schedule") as batch:
             if "processing_started_at" not in cols:
                 batch.add_column(sa.Column("processing_started_at", sa.DateTime(timezone=True), nullable=True))
+            if "quota_date" not in cols:
+                batch.add_column(sa.Column("quota_date", sa.String(length=10), nullable=True))
             if "ck_sched_status" in checks:
                 batch.drop_constraint("ck_sched_status", type_="check")
             if "ck_sched_recurrence" in checks:
@@ -113,6 +115,8 @@ def downgrade():
                 "ck_sched_recurrence",
                 "recurrence_rule IN ('once', 'daily', 'weekly', 'fajr_adhkar', 'morning_adhkar', 'evening_adhkar', 'friday_special')",
             )
+            if "quota_date" in cols:
+                batch.drop_column("quota_date")
             if "processing_started_at" in cols:
                 batch.drop_column("processing_started_at")
     if "workspaces" in tables:
