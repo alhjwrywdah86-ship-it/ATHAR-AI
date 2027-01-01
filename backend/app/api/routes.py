@@ -1574,6 +1574,25 @@ async def create_schedule(
             else datetime.now(timezone.utc) + timedelta(minutes=5)
         )
     )
+    duplicate = (
+        db.query(PublishSchedule.id)
+        .filter(
+            PublishSchedule.workspace_id == ws.id,
+            PublishSchedule.social_account_id == social.id,
+            PublishSchedule.content_id == payload.content_id,
+            PublishSchedule.card_design_id == payload.card_design_id,
+            PublishSchedule.scheduled_for == sched_time,
+            PublishSchedule.recurrence_rule == payload.recurrence_rule,
+            PublishSchedule.status != "cancelled",
+        )
+        .first()
+    )
+    if duplicate:
+        raise HTTPException(
+            status_code=409,
+            detail="توجد مهمة مطابقة لهذه الصفحة والمحتوى والموعد بالفعل؛ لم تتم إضافة مهمة مكررة",
+        )
+
     if payload.card_design_id:
         card = (
             db.query(CardDesign)
