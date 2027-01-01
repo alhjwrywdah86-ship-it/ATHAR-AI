@@ -152,14 +152,14 @@ async def execute_schedule_item_detailed(
     if not schedule:
         return False, "مهمة الجدولة غير موجودة", "", "not_found"
 
-    if not bypass_engine_check and schedule.status != "pending":
+    if schedule.status != "pending":
         return False, "المهمة قيد المعالجة أو تم تنفيذها مسبقاً", "", "already_claimed"
 
     workspace = db.get(Workspace, schedule.workspace_id)
     if not workspace:
         return False, "مساحة العمل غير موجودة", "", "not_found"
 
-    if not bypass_engine_check and workspace.engine_status != "running":
+    if workspace.engine_status != "running":
         return False, "محرك النشر متوقف أو في حالة إيقاف مؤقت", "", "engine_paused"
 
     today_start = get_workspace_today_start_utc(workspace.timezone)
@@ -238,20 +238,17 @@ async def execute_schedule_item_detailed(
         if card and card.rendered_image_url:
             image_url = card.rendered_image_url
 
-    # Atomically claim pending schedule so concurrent ticks/workers cannot double-publish
-    if not bypass_engine_check:
-        claimed = (
-            db.query(PublishSchedule)
-            .filter(PublishSchedule.id == schedule.id, PublishSchedule.status == "pending")
-            .update({"status": "processing"}, synchronize_session=False)
-        )
-        db.commit()
-        if claimed == 0:
-            return False, "المهمة قيد المعالجة بالفعل", "", "already_claimed"
-        db.refresh(schedule)
-    else:
-        schedule.status = "processing"
-        db.commit()
+    # Atomically claim only a pending schedule. Manual actions cannot bypass
+    # workspace engine state or the claim, preventing concurrent duplicate posts.
+    claimed = (
+        db.query(PublishSchedule)
+        .filter(PublishSchedule.id == schedule.id, PublishSchedule.status == "pending")
+        .update({"status": "processing"}, synchronize_session=False)
+    )
+    db.commit()
+    if claimed == 0:
+        return False, "المهمة قيد المعالجة بالفعل", "", "already_claimed"
+    db.refresh(schedule)
 
     ok = False
     post_id = ""

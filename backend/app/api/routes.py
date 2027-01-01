@@ -26,7 +26,6 @@ from app.core.security import (
 from app.db.database import (
     REAL_PILOT_PAGE_NAME,
     get_db,
-    migrate_legacy_page_bindings,
     seed_pilot_workspace,
 )
 from app.db.models import (
@@ -470,8 +469,6 @@ def get_dashboard(
         .scalar()
         or 0
     )
-
-    migrate_legacy_page_bindings(db, ws.id)
     today_start = get_workspace_today_start_utc(ws.timezone)
     pub_today = (
         db.query(func.count(PublishLog.id))
@@ -557,8 +554,8 @@ async def engine_control(
     if action in {"start", "resume"}:
         ws.engine_status = "running"
         db.commit()
-        await run_due_schedules_tick(db)
-        return {"engine_status": "running", "message": "تم تشغيل محرك النشر الآلي"}
+        summary = await run_due_schedules_tick(db, workspace_id=ws.id)
+        return {"engine_status": "running", "processed": summary["processed"], "published": summary["published"], "failed": summary["failed"], "message": "تم تشغيل محرك النشر الآلي لهذه المساحة فقط"}
     if action == "pause":
         ws.engine_status = "paused"
         db.commit()
@@ -568,19 +565,21 @@ async def engine_control(
         db.commit()
         return {"engine_status": "stopped", "message": "تم إيقاف محرك النشر"}
     if action == "retry_failed":
-        failed = (
-            db.query(PublishSchedule)
-            .filter(PublishSchedule.workspace_id == ws.id, PublishSchedule.status == "failed")
-            .all()
-        )
+        if ws.engine_status != "running":
+            raise HTTPException(status_code=409, detail="يجب تشغيل محرك هذه المساحة قبل إعادة المحاولة")
+        failed_ids = [row.id for row in db.query(PublishSchedule.id).filter(PublishSchedule.workspace_id == ws.id, PublishSchedule.status == "failed").all()]
+        retried = 0
         succeeded = 0
-        for row in failed:
-            row.status = "pending"
+        for schedule_id in failed_ids:
+            claimed = (db.query(PublishSchedule).filter(PublishSchedule.id == schedule_id, PublishSchedule.workspace_id == ws.id, PublishSchedule.status == "failed").update({"status": "pending"}, synchronize_session=False))
             db.commit()
-            ok, _, _ = await execute_schedule_item(db, row.id, bypass_engine_check=True)
+            if not claimed:
+                continue
+            retried += 1
+            ok, _, _ = await execute_schedule_item(db, schedule_id)
             if ok:
                 succeeded += 1
-        return {"retried": len(failed), "succeeded": succeeded, "message": f"تمت إعادة محاولة {len(failed)} مهمة"}
+        return {"retried": retried, "succeeded": succeeded, "message": f"تمت إعادة محاولة {retried} مهمة"}
     raise HTTPException(status_code=400, detail="أمر المحرك غير معروف")
 
 
@@ -866,7 +865,6 @@ def serialize_social_account(row: SocialAccount, hint_override: Optional[str] = 
 @router.get("/workspaces/{workspace_id}/social-accounts")
 @router.get("/workspaces/{workspace_id}/accounts")
 def list_social_accounts(ws: Workspace = Depends(get_owned_workspace), db: Session = Depends(get_db)):
-    migrate_legacy_page_bindings(db, ws.id)
     rows = (
         db.query(SocialAccount)
         .filter(SocialAccount.workspace_id == ws.id)
@@ -885,7 +883,6 @@ def connect_social_account(
     ws: Workspace = Depends(get_owned_workspace),
     db: Session = Depends(get_db),
 ):
-    migrate_legacy_page_bindings(db, ws.id)
     clean_platform = "instagram" if (payload.platform or "").strip().lower() == "instagram" else "facebook"
     clean_page_id = normalize_page_id(payload.page_id)
     clean_page_name = (payload.page_name or "").strip() or REAL_PILOT_PAGE_NAME
@@ -966,7 +963,6 @@ def connect_social_account(
     db.add(acc)
     db.commit()
     db.refresh(acc)
-    migrate_legacy_page_bindings(db, ws.id)
     return {
         "saved": True,
         "message": "تم ربط وحفظ الصفحة بنجاح في قاعدة البيانات السحابية",
@@ -1150,7 +1146,6 @@ def load_serialized_schedule(db: Session, schedule_id: str) -> Optional[dict]:
 
 @router.get("/workspaces/{workspace_id}/schedules")
 def list_schedules(ws: Workspace = Depends(get_owned_workspace), db: Session = Depends(get_db)):
-    migrate_legacy_page_bindings(db, ws.id)
     rows = (
         db.query(PublishSchedule, ContentItem, SocialAccount, CardDesign)
         .outerjoin(ContentItem, ContentItem.id == PublishSchedule.content_id)
@@ -1170,7 +1165,6 @@ async def create_schedule(
     ws: Workspace = Depends(get_owned_workspace),
     db: Session = Depends(get_db),
 ):
-    migrate_legacy_page_bindings(db, ws.id)
     social = (
         db.query(SocialAccount)
         .filter(SocialAccount.id == payload.social_account_id, SocialAccount.workspace_id == ws.id)
@@ -1227,7 +1221,7 @@ async def create_schedule(
     db.refresh(sched)
 
     if payload.publish_now:
-        ok, msg, post_id = await execute_schedule_item(db, sched.id, bypass_engine_check=True)
+        ok, msg, post_id = await execute_schedule_item(db, sched.id)
         return {
             "schedule": load_serialized_schedule(db, sched.id) or sched,
             "execution": {"success": ok, "message": msg, "post_id": post_id},
@@ -1301,10 +1295,8 @@ async def process_due_schedules(
     ws: Workspace = Depends(get_owned_workspace),
     db: Session = Depends(get_db),
 ):
-    migrate_legacy_page_bindings(db, ws.id)
     if ws.engine_status != "running":
-        ws.engine_status = "running"
-        db.commit()
+        raise HTTPException(status_code=409, detail="محرك هذه المساحة متوقف؛ شغّله صراحةً قبل معالجة الجدولة")
     summary = await run_due_schedules_tick(db, workspace_id=ws.id)
     return {
         "processed": summary["processed"],
@@ -1331,7 +1323,7 @@ async def publish_now(
     )
     if not sched:
         raise HTTPException(status_code=404, detail="المهمة غير موجودة")
-    ok, msg, post_id = await execute_schedule_item(db, sched.id, bypass_engine_check=True)
+    ok, msg, post_id = await execute_schedule_item(db, sched.id)
     return {"success": ok, "message": msg, "post_id": post_id}
 
 
@@ -1356,7 +1348,6 @@ def delete_schedule(
 # --- 7. Analytics & CSV Export ---
 @router.get("/workspaces/{workspace_id}/analytics")
 def get_analytics(ws: Workspace = Depends(get_owned_workspace), db: Session = Depends(get_db)):
-    migrate_legacy_page_bindings(db, ws.id)
     log_rows = (
         db.query(PublishLog, SocialAccount, PublishSchedule, ContentItem)
         .outerjoin(SocialAccount, SocialAccount.id == PublishLog.social_account_id)
