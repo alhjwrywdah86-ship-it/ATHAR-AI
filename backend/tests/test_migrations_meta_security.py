@@ -532,3 +532,61 @@ async def test_parallel_workers_publish_once_and_stale_recovery_keeps_quota(monk
             assert db.query(PublishLog).filter(PublishLog.schedule_id == schedule_id).count() == 2
     finally:
         engine.dispose()
+
+
+
+def test_meta_oauth_cannot_replace_the_single_personal_facebook_account():
+    engine = create_engine("sqlite:///:memory:")
+    Base.metadata.create_all(engine)
+    factory = sessionmaker(bind=engine, expire_on_commit=False)
+    try:
+        with factory() as db:
+            owner = User(full_name="One Meta Identity", email="one-meta@example.test", password_hash="test")
+            db.add(owner)
+            db.flush()
+            workspace = Workspace(owner_user_id=owner.id, name="Protected workspace")
+            db.add(workspace)
+            db.flush()
+            connection = MetaUserConnection(
+                owner_user_id=owner.id,
+                meta_user_id="original-meta-personal-id",
+                meta_user_name="Original Account",
+                encrypted_user_access_token="encrypted:original-central-token",
+                granted_scopes="pages_show_list,pages_read_engagement,pages_manage_posts",
+            )
+            page = SocialAccount(
+                workspace_id=workspace.id, platform="facebook", page_id="123456789",
+                page_name="Original Page", encrypted_access_token="encrypted:original-page-token",
+                connection_status="connected",
+            )
+            db.add_all([connection, page])
+            db.commit()
+
+            with pytest.raises(HTTPException) as exc:
+                routes._assert_single_meta_identity(connection, "different-personal-account")
+            assert exc.value.status_code == 409
+            db.refresh(connection)
+            db.refresh(page)
+            assert connection.meta_user_id == "original-meta-personal-id"
+            assert connection.encrypted_user_access_token == "encrypted:original-central-token"
+            assert page.page_id == "123456789"
+            assert page.encrypted_access_token == "encrypted:original-page-token"
+
+            # Reauthorizing the same personal account remains supported.
+            routes._assert_single_meta_identity(connection, "original-meta-personal-id")
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_meta_page_listing_rejects_connection_missing_required_scopes(monkeypatch):
+    connection = MetaUserConnection(
+        owner_user_id="owner-id",
+        meta_user_id="meta-user-id",
+        encrypted_user_access_token="encrypted:central",
+        granted_scopes="pages_show_list",
+    )
+    with pytest.raises(HTTPException) as exc:
+        await routes._load_meta_pages(connection)
+    assert exc.value.status_code == 403
+    assert "صلاحيات" in exc.value.detail
