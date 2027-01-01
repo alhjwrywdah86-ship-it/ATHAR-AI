@@ -274,6 +274,7 @@ async def test_definite_meta_rejection_releases_daily_quota(db, monkeypatch):
     assert not ok
     assert code == "failed"
     assert schedule.status == "failed"
+    assert schedule.quota_date == quota.quota_date
     assert quota.reserved_count == 0
 
 
@@ -322,4 +323,5 @@ async def test_ambiguous_meta_result_keeps_daily_quota_reserved(db, monkeypatch)
     assert not ok
     assert code == "uncertain"
     assert schedule.status == "uncertain"
+    assert schedule.quota_date == quota.quota_date
     assert quota.reserved_count == 1
