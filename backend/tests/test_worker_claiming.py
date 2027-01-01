@@ -2,11 +2,16 @@ from datetime import datetime, timezone
 
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
+import asyncio
+import pytest
 
 from app.db.models import Base, PublishSchedule, User, Workspace, SocialAccount
 
 
-def test_two_independent_workers_cannot_claim_same_schedule():
+@pytest.mark.asyncio
+async def test_two_independent_workers_cannot_dispatch_same_schedule(monkeypatch):
+    import app.services.publisher as publisher
+
     engine = create_engine(
         "sqlite://",
         connect_args={"check_same_thread": False},
@@ -32,8 +37,16 @@ def test_two_independent_workers_cannot_claim_same_schedule():
             )
             setup.add(social)
             setup.flush()
+            content = __import__("app.db.models", fromlist=["ContentItem"]).ContentItem(
+                workspace_id=workspace.id, category="general", title="Verified",
+                body_text="Verified content for concurrent worker regression.",
+                verification_status="verified",
+            )
+            setup.add(content)
+            setup.flush()
             schedule = PublishSchedule(
                 workspace_id=workspace.id,
+                content_id=content.id,
                 social_account_id=social.id,
                 scheduled_for=datetime.now(timezone.utc),
                 recurrence_rule="once",
@@ -43,34 +56,34 @@ def test_two_independent_workers_cannot_claim_same_schedule():
             setup.commit()
             schedule_id = schedule.id
 
-        # Separate database sessions model separate worker processes. The
-        # conditional UPDATE is the cross-process claim boundary; an in-memory
-        # asyncio lock cannot provide this guarantee across workers.
+        dispatch_started = asyncio.Event()
+        allow_dispatch_to_finish = asyncio.Event()
+        calls = 0
+
+        async def fake_dispatch(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            dispatch_started.set()
+            await allow_dispatch_to_finish.wait()
+            return True, "test-post-id", ""
+
+        monkeypatch.setattr(publisher, "dispatch_to_meta", fake_dispatch)
+
+        # Two independent SQLAlchemy sessions invoke the production execution
+        # path. Hold worker A inside the simulated Meta request while worker B
+        # attempts the same schedule; only the DB conditional UPDATE may win.
         with Session() as worker_a, Session() as worker_b:
-            claimed_a = (
-                worker_a.query(PublishSchedule)
-                .filter(PublishSchedule.id == schedule_id, PublishSchedule.status == "pending")
-                .update(
-                    {"status": "processing", "processing_started_at": datetime.now(timezone.utc)},
-                    synchronize_session=False,
-                )
-            )
-            worker_a.commit()
+            first = asyncio.create_task(publisher.execute_schedule_item_detailed(worker_a, schedule_id))
+            await asyncio.wait_for(dispatch_started.wait(), timeout=2)
+            second = await publisher.execute_schedule_item_detailed(worker_b, schedule_id)
+            assert second[3] == "already_claimed"
+            allow_dispatch_to_finish.set()
+            first_result = await asyncio.wait_for(first, timeout=2)
+            assert first_result[0] is True
+            assert calls == 1
 
-            claimed_b = (
-                worker_b.query(PublishSchedule)
-                .filter(PublishSchedule.id == schedule_id, PublishSchedule.status == "pending")
-                .update(
-                    {"status": "processing", "processing_started_at": datetime.now(timezone.utc)},
-                    synchronize_session=False,
-                )
-            )
-            worker_b.commit()
-
-            assert claimed_a == 1
-            assert claimed_b == 0
-            with Session() as verify:
-                row = verify.get(PublishSchedule, schedule_id)
-                assert row.status == "processing"
+        with Session() as verify:
+            row = verify.get(PublishSchedule, schedule_id)
+            assert row.status == "published"
     finally:
         engine.dispose()
