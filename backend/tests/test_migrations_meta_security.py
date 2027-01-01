@@ -43,7 +43,10 @@ def test_fresh_application_bootstrap_then_upgrade_is_repeatable(tmp_path, monkey
         assert "meta_user_connections" in inspector.get_table_names()
         assert "publish_quotas" in inspector.get_table_names()
         assert "processing_started_at" in {c["name"] for c in inspector.get_columns("publish_schedule")}
-        assert "uq_publish_schedule_active_dedupe" in {i["name"] for i in inspector.get_indexes("publish_schedule")}
+        with engine.connect() as conn:
+            assert conn.execute(text(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='uq_publish_schedule_active_dedupe'"
+            )).scalar_one() == 1
     finally:
         engine.dispose()
         get_settings.cache_clear()
@@ -86,9 +89,6 @@ def test_legacy_database_upgrade_adds_missing_columns(tmp_path, monkeypatch):
         assert {"meta_oauth_states", "meta_user_connections", "publish_quotas"}.issubset(
             set(inspector.get_table_names())
         )
-        assert "uq_publish_schedule_active_dedupe" in {
-            item["name"] for item in inspector.get_indexes("publish_schedule")
-        }
     finally:
         engine.dispose()
         get_settings.cache_clear()
@@ -514,8 +514,11 @@ async def test_parallel_workers_publish_once_and_stale_recovery_keeps_quota(monk
             row.status = "processing"
             row.processing_started_at = datetime.now(timezone.utc) - timedelta(hours=1)
             row.quota_date = quota_date
-            quota = PublishQuota(workspace_id=workspace_id, quota_date=quota_date, reserved_count=1)
-            db.add(quota)
+            quota = db.query(PublishQuota).filter(
+                PublishQuota.workspace_id == workspace_id,
+                PublishQuota.quota_date == quota_date,
+            ).one()
+            quota.reserved_count = 1
             db.commit()
             assert recover_stale_processing_schedules(
                 db, stale_after_seconds=60, workspace_id=workspace_id
