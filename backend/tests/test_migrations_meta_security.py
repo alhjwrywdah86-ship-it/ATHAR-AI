@@ -86,23 +86,33 @@ async def test_meta_page_import_keeps_page_tokens_scoped_to_each_workspace(monke
             db.commit()
 
             async def fake_pages(_connection):
-                return [{"id": "123456789", "name": "Test Page",
-                         "access_token": "PAGE_TOKEN_FOR_TEST_ONLY", "tasks": ["CREATE_CONTENT"]}]
+                return [
+                    {"id": "123456789", "name": "Workspace A Page",
+                     "access_token": "PAGE_TOKEN_A_TEST_ONLY", "tasks": ["CREATE_CONTENT"]},
+                    {"id": "987654321", "name": "Workspace B Page",
+                     "access_token": "PAGE_TOKEN_B_TEST_ONLY", "tasks": ["CREATE_CONTENT"]},
+                ]
 
             monkeypatch.setattr(routes, "_load_meta_pages", fake_pages)
             monkeypatch.setattr(routes, "encrypt_social_token", lambda token: "encrypted:" + token)
             monkeypatch.setattr(routes, "serialize_social_account", lambda row: {
                 "id": row.id, "workspace_id": row.workspace_id, "page_id": row.page_id
             })
-            payload = routes.MetaPagesImportRequest(page_ids=["123456789"])
-            await routes.meta_import_pages(payload, first, owner, db)
-            await routes.meta_import_pages(payload, second, owner, db)
+            await routes.meta_import_pages(
+                routes.MetaPagesImportRequest(page_ids=["123456789"]), first, owner, db
+            )
+            await routes.meta_import_pages(
+                routes.MetaPagesImportRequest(page_ids=["987654321"]), second, owner, db
+            )
 
-            rows = db.query(SocialAccount).filter(SocialAccount.page_id == "123456789").all()
+            rows = db.query(SocialAccount).all()
+            by_workspace = {row.workspace_id: row for row in rows}
             assert len(rows) == 2
-            assert {row.workspace_id for row in rows} == {first.id, second.id}
-            assert all(row.encrypted_access_token == "encrypted:PAGE_TOKEN_FOR_TEST_ONLY" for row in rows)
-            assert rows[0].id != rows[1].id
+            assert by_workspace[first.id].page_id == "123456789"
+            assert by_workspace[second.id].page_id == "987654321"
+            assert by_workspace[first.id].encrypted_access_token == "encrypted:PAGE_TOKEN_A_TEST_ONLY"
+            assert by_workspace[second.id].encrypted_access_token == "encrypted:PAGE_TOKEN_B_TEST_ONLY"
+            assert by_workspace[first.id].encrypted_access_token != by_workspace[second.id].encrypted_access_token
     finally:
         engine.dispose()
 
