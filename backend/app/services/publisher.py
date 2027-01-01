@@ -234,15 +234,25 @@ async def execute_schedule_item_detailed(
 
     image_url = ""
     if schedule.card_design_id:
-        card = db.get(CardDesign, schedule.card_design_id)
-        if card and card.rendered_image_url:
+        card = (
+            db.query(CardDesign)
+            .filter(CardDesign.id == schedule.card_design_id, CardDesign.workspace_id == workspace.id)
+            .first()
+        )
+        if card and card.content_id == content.id and card.rendered_image_url:
             image_url = card.rendered_image_url
 
     # Atomically claim only a pending schedule. Manual actions cannot bypass
     # workspace engine state or the claim, preventing concurrent duplicate posts.
     claimed = (
         db.query(PublishSchedule)
-        .filter(PublishSchedule.id == schedule.id, PublishSchedule.status == "pending")
+        .filter(
+            PublishSchedule.id == schedule.id,
+            PublishSchedule.status == "pending",
+            PublishSchedule.workspace_id == Workspace.id,
+            Workspace.id == workspace.id,
+            Workspace.engine_status == "running",
+        )
         .update({"status": "processing"}, synchronize_session=False)
     )
     db.commit()

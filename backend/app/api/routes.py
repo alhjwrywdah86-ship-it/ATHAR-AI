@@ -10,7 +10,7 @@ import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import AliasChoices, BaseModel, Field
-from sqlalchemy import desc, func
+from sqlalchemy import and_, desc, func
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
@@ -214,10 +214,9 @@ def health_check(db: Session = Depends(get_db)):
     }
 
 
-@router.api_route("/cron/tick", methods=["GET", "POST"])
+@router.post("/cron/tick")
 async def cron_tick(
     request: Request,
-    key: Optional[str] = Query(default=None),
     db: Session = Depends(get_db),
 ):
     settings = get_settings()
@@ -295,7 +294,7 @@ def register(payload: RegisterRequest, db: Session = Depends(get_db)):
 def login(payload: LoginRequest, db: Session = Depends(get_db)):
     email = payload.email.strip().lower()
     user = db.query(User).filter(User.email == email).first()
-    if not user or not verify_password(payload.password, user.password_hash):
+    if not user or not user.is_active or not verify_password(payload.password, user.password_hash):
         raise HTTPException(status_code=401, detail="بيانات الدخول غير صحيحة")
 
     token = create_access_token(user.id, user.email, user.full_name)
@@ -491,9 +490,9 @@ def get_dashboard(
     )
     recent_log_rows = (
         db.query(PublishLog, SocialAccount, PublishSchedule, ContentItem)
-        .outerjoin(SocialAccount, SocialAccount.id == PublishLog.social_account_id)
-        .outerjoin(PublishSchedule, PublishSchedule.id == PublishLog.schedule_id)
-        .outerjoin(ContentItem, ContentItem.id == PublishSchedule.content_id)
+        .outerjoin(SocialAccount, and_(SocialAccount.id == PublishLog.social_account_id, SocialAccount.workspace_id == PublishLog.workspace_id))
+        .outerjoin(PublishSchedule, and_(PublishSchedule.id == PublishLog.schedule_id, PublishSchedule.workspace_id == PublishLog.workspace_id))
+        .outerjoin(ContentItem, and_(ContentItem.id == PublishSchedule.content_id, ContentItem.workspace_id == PublishSchedule.workspace_id))
         .filter(PublishLog.workspace_id == ws.id)
         .order_by(desc(PublishLog.published_at))
         .limit(8)
@@ -809,9 +808,16 @@ def create_card(
     ws: Workspace = Depends(get_owned_workspace),
     db: Session = Depends(get_db),
 ):
+    content = (
+        db.query(ContentItem)
+        .filter(ContentItem.id == payload.content_id, ContentItem.workspace_id == ws.id)
+        .first()
+    )
+    if not content:
+        raise HTTPException(status_code=404, detail="المحتوى المرتبط بالبطاقة غير موجود في هذه المساحة")
     card = CardDesign(
         workspace_id=ws.id,
-        content_id=payload.content_id,
+        content_id=content.id,
         template_name=payload.template_name,
         aspect_ratio=payload.aspect_ratio,
         custom_footer=payload.custom_footer or f"صدقة جارية — {ws.name}",
@@ -1133,9 +1139,9 @@ def serialize_schedule(
 def load_serialized_schedule(db: Session, schedule_id: str) -> Optional[dict]:
     row = (
         db.query(PublishSchedule, ContentItem, SocialAccount, CardDesign)
-        .outerjoin(ContentItem, ContentItem.id == PublishSchedule.content_id)
-        .outerjoin(SocialAccount, SocialAccount.id == PublishSchedule.social_account_id)
-        .outerjoin(CardDesign, CardDesign.id == PublishSchedule.card_design_id)
+        .outerjoin(ContentItem, and_(ContentItem.id == PublishSchedule.content_id, ContentItem.workspace_id == PublishSchedule.workspace_id))
+        .outerjoin(SocialAccount, and_(SocialAccount.id == PublishSchedule.social_account_id, SocialAccount.workspace_id == PublishSchedule.workspace_id))
+        .outerjoin(CardDesign, and_(CardDesign.id == PublishSchedule.card_design_id, CardDesign.workspace_id == PublishSchedule.workspace_id))
         .filter(PublishSchedule.id == schedule_id)
         .first()
     )
@@ -1149,9 +1155,9 @@ def load_serialized_schedule(db: Session, schedule_id: str) -> Optional[dict]:
 def list_schedules(ws: Workspace = Depends(get_owned_workspace), db: Session = Depends(get_db)):
     rows = (
         db.query(PublishSchedule, ContentItem, SocialAccount, CardDesign)
-        .outerjoin(ContentItem, ContentItem.id == PublishSchedule.content_id)
-        .outerjoin(SocialAccount, SocialAccount.id == PublishSchedule.social_account_id)
-        .outerjoin(CardDesign, CardDesign.id == PublishSchedule.card_design_id)
+        .outerjoin(ContentItem, and_(ContentItem.id == PublishSchedule.content_id, ContentItem.workspace_id == PublishSchedule.workspace_id))
+        .outerjoin(SocialAccount, and_(SocialAccount.id == PublishSchedule.social_account_id, SocialAccount.workspace_id == PublishSchedule.workspace_id))
+        .outerjoin(CardDesign, and_(CardDesign.id == PublishSchedule.card_design_id, CardDesign.workspace_id == PublishSchedule.workspace_id))
         .filter(PublishSchedule.workspace_id == ws.id)
         .order_by(desc(PublishSchedule.scheduled_for))
         .limit(100)
@@ -1208,6 +1214,17 @@ async def create_schedule(
             else datetime.now(timezone.utc) + timedelta(minutes=5)
         )
     )
+    if payload.card_design_id:
+        card = (
+            db.query(CardDesign)
+            .filter(CardDesign.id == payload.card_design_id, CardDesign.workspace_id == ws.id)
+            .first()
+        )
+        if not card:
+            raise HTTPException(status_code=404, detail="التصميم غير موجود في هذه المساحة")
+        if not payload.content_id or card.content_id != payload.content_id:
+            raise HTTPException(status_code=422, detail="يجب أن تكون البطاقة مرتبطة بالمحتوى نفسه المحدد للجدولة")
+
     sched = PublishSchedule(
         workspace_id=ws.id,
         content_id=payload.content_id,
@@ -1272,7 +1289,22 @@ def update_schedule(
             sched.content_id = None
 
     if payload.card_design_id is not None:
+        if payload.card_design_id:
+            card = (
+                db.query(CardDesign)
+                .filter(CardDesign.id == payload.card_design_id, CardDesign.workspace_id == ws.id)
+                .first()
+            )
+            if not card:
+                raise HTTPException(status_code=404, detail="التصميم غير موجود في هذه المساحة")
+            target_content_id = payload.content_id if "content_id" in payload.model_fields_set else sched.content_id
+            if not target_content_id or card.content_id != target_content_id:
+                raise HTTPException(status_code=422, detail="يجب أن تكون البطاقة مرتبطة بالمحتوى نفسه المحدد للجدولة")
         sched.card_design_id = payload.card_design_id or None
+    elif "content_id" in payload.model_fields_set and sched.card_design_id:
+        card = db.query(CardDesign).filter(CardDesign.id == sched.card_design_id, CardDesign.workspace_id == ws.id).first()
+        if payload.content_id and (not card or card.content_id != payload.content_id):
+            raise HTTPException(status_code=422, detail="لا يمكن تغيير المحتوى مع الاحتفاظ ببطاقة مرتبطة بمحتوى مختلف")
 
     if payload.recurrence_rule is not None:
         if payload.recurrence_rule not in ALLOWED_RECURRENCE_RULES:
@@ -1285,6 +1317,8 @@ def update_schedule(
     if payload.status is not None:
         if payload.status not in {"pending", "cancelled"}:
             raise HTTPException(status_code=400, detail="لا يمكن تعديل الحالة إلا إلى pending أو cancelled")
+        if sched.status not in {"pending", "failed"}:
+            raise HTTPException(status_code=409, detail="لا يمكن تغيير حالة مهمة قيد المعالجة أو مكتملة")
         sched.status = payload.status
 
     db.commit()
@@ -1351,9 +1385,9 @@ def delete_schedule(
 def get_analytics(ws: Workspace = Depends(get_owned_workspace), db: Session = Depends(get_db)):
     log_rows = (
         db.query(PublishLog, SocialAccount, PublishSchedule, ContentItem)
-        .outerjoin(SocialAccount, SocialAccount.id == PublishLog.social_account_id)
-        .outerjoin(PublishSchedule, PublishSchedule.id == PublishLog.schedule_id)
-        .outerjoin(ContentItem, ContentItem.id == PublishSchedule.content_id)
+        .outerjoin(SocialAccount, and_(SocialAccount.id == PublishLog.social_account_id, SocialAccount.workspace_id == PublishLog.workspace_id))
+        .outerjoin(PublishSchedule, and_(PublishSchedule.id == PublishLog.schedule_id, PublishSchedule.workspace_id == PublishLog.workspace_id))
+        .outerjoin(ContentItem, and_(ContentItem.id == PublishSchedule.content_id, ContentItem.workspace_id == PublishSchedule.workspace_id))
         .filter(PublishLog.workspace_id == ws.id)
         .order_by(desc(PublishLog.published_at))
         .limit(100)
