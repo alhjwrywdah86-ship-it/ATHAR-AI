@@ -12,7 +12,7 @@ from sqlalchemy import create_engine, inspect, text
 from sqlalchemy.orm import sessionmaker
 
 from app.db.models import (
-    Base, MetaOAuthState, MetaUserConnection, PublishLog, PublishQuota,
+    Base, ContentItem, MetaOAuthState, MetaUserConnection, PublishLog, PublishQuota,
     PublishSchedule, SocialAccount, User, Workspace,
 )
 from app.services.publisher import reserve_daily_publish_quota, recover_stale_processing_schedules
@@ -334,5 +334,43 @@ def test_stale_processing_is_quarantined_without_releasing_reserved_quota():
             assert db.query(PublishLog).filter(PublishLog.schedule_id == schedule.id).count() == 1
             assert recover_stale_processing_schedules(db, stale_after_seconds=60, workspace_id=workspace.id) == 0
             assert db.query(PublishLog).filter(PublishLog.schedule_id == schedule.id).count() == 1
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_identical_schedule_request_is_rejected_without_creating_duplicate():
+    engine = create_engine("sqlite:///:memory:")
+    Base.metadata.create_all(engine)
+    factory = sessionmaker(bind=engine, expire_on_commit=False)
+    try:
+        with factory() as db:
+            owner = User(full_name="Dedup Owner", email="dedup-owner@example.test", password_hash="test")
+            db.add(owner)
+            db.flush()
+            workspace = Workspace(owner_user_id=owner.id, name="Dedup")
+            db.add(workspace)
+            db.flush()
+            social = SocialAccount(
+                workspace_id=workspace.id, platform="facebook", page_id="444444444",
+                page_name="Dedup Page", encrypted_access_token="encrypted:test",
+                connection_status="connected",
+            )
+            content = ContentItem(
+                workspace_id=workspace.id, category="general", title="Verified",
+                body_text="Test content", verification_status="verified",
+            )
+            db.add_all([social, content])
+            db.commit()
+            requested_time = datetime.now(timezone.utc) + timedelta(hours=2)
+            payload = routes.ScheduleCreateRequest(
+                content_id=content.id, social_account_id=social.id,
+                scheduled_for=requested_time, recurrence_rule="once",
+            )
+            await routes.create_schedule(payload, workspace, db)
+            with pytest.raises(HTTPException) as exc:
+                await routes.create_schedule(payload, workspace, db)
+            assert exc.value.status_code == 409
+            assert db.query(PublishSchedule).filter(PublishSchedule.workspace_id == workspace.id).count() == 1
     finally:
         engine.dispose()
