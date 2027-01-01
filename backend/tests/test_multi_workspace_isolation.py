@@ -325,3 +325,58 @@ async def test_ambiguous_meta_result_keeps_daily_quota_reserved(db, monkeypatch)
     assert schedule.status == "uncertain"
     assert schedule.quota_date == quota.quota_date
     assert quota.reserved_count == 1
+
+def test_confirmed_not_published_releases_original_quota_reservation(db):
+    from app.api.routes import UncertainResolutionRequest, resolve_uncertain_schedule
+    from app.db.models import PublishQuota
+
+    owner = make_user(db, "manual-resolution@example.test")
+    workspace = make_workspace(db, owner, "Manual resolution")
+    social = SocialAccount(
+        workspace_id=workspace.id,
+        platform="facebook",
+        page_id="777888999",
+        page_name="Manual resolution page",
+        encrypted_access_token="unused",
+        connection_status="connected",
+    )
+    content = ContentItem(
+        workspace_id=workspace.id,
+        category="general",
+        title="Verified content",
+        body_text="A sufficiently long verified test body.",
+        verification_status="verified",
+    )
+    db.add_all([social, content])
+    db.flush()
+    quota_date = datetime.now(timezone.utc).date().isoformat()
+    quota = PublishQuota(
+        workspace_id=workspace.id,
+        quota_date=quota_date,
+        reserved_count=1,
+    )
+    db.add(quota)
+    schedule = PublishSchedule(
+        workspace_id=workspace.id,
+        content_id=content.id,
+        social_account_id=social.id,
+        scheduled_for=datetime.now(timezone.utc) - timedelta(minutes=1),
+        recurrence_rule="once",
+        status="uncertain",
+        quota_date=quota_date,
+    )
+    db.add(schedule)
+    db.commit()
+
+    result = resolve_uncertain_schedule(
+        schedule.id,
+        UncertainResolutionRequest(resolution="not_published"),
+        workspace,
+        db,
+    )
+
+    db.refresh(schedule)
+    db.refresh(quota)
+    assert result["resolved"] is True
+    assert schedule.status == "failed"
+    assert quota.reserved_count == 0
