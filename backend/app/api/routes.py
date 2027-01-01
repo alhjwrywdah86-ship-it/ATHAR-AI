@@ -13,6 +13,7 @@ from fastapi.responses import JSONResponse, RedirectResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import AliasChoices, BaseModel, Field
 from sqlalchemy import and_, desc, func, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
@@ -1614,7 +1615,14 @@ async def create_schedule(
         status="pending",
     )
     db.add(sched)
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=409,
+            detail="توجد مهمة نشطة مطابقة بالفعل؛ منع قيد قاعدة البيانات إنشاء مهمة مكررة",
+        ) from exc
     db.refresh(sched)
 
     if payload.publish_now:
@@ -1700,7 +1708,14 @@ def update_schedule(
             raise HTTPException(status_code=409, detail="لا يمكن تغيير حالة مهمة قيد المعالجة أو مكتملة")
         sched.status = payload.status
 
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=409,
+            detail="تعديل الجدولة يتعارض مع مهمة نشطة أخرى؛ لم يتم حفظ التعديل",
+        ) from exc
     return {"schedule": load_serialized_schedule(db, sched.id) or sched}
 
 
