@@ -1,5 +1,7 @@
 import asyncio
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
+import hashlib
 from pathlib import Path
 
 import pytest
@@ -8,7 +10,7 @@ from alembic.config import Config
 from sqlalchemy import create_engine, inspect, text
 from sqlalchemy.orm import sessionmaker
 
-from app.db.models import Base, MetaUserConnection, SocialAccount, User, Workspace
+from app.db.models import Base, MetaOAuthState, MetaUserConnection, SocialAccount, User, Workspace
 import app.api.routes as routes
 
 
@@ -141,3 +143,34 @@ def test_oauth_provider_error_is_not_reflected_to_frontend():
         finally:
             engine.dispose()
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("state_mode", ["expired", "consumed"])
+def test_oauth_callback_rejects_expired_or_replayed_state(state_mode):
+    engine = create_engine("sqlite:///:memory:")
+    Base.metadata.create_all(engine)
+    factory = sessionmaker(bind=engine)
+    raw_state = "test-state-that-must-never-be-used-in-production"
+    now = datetime.now(timezone.utc)
+    try:
+        with factory() as db:
+            user = User(full_name="OAuth Test", email="oauth-state@example.test", password_hash="test")
+            db.add(user)
+            db.flush()
+            row = MetaOAuthState(
+                state_hash=hashlib.sha256(raw_state.encode()).hexdigest(),
+                owner_user_id=user.id,
+                expires_at=now - timedelta(minutes=1) if state_mode == "expired" else now + timedelta(minutes=5),
+                consumed_at=now if state_mode == "consumed" else None,
+            )
+            db.add(row)
+            db.commit()
+            request = SimpleNamespace(cookies={"athar_meta_oauth_state": raw_state})
+            with pytest.raises(HTTPException) as exc:
+                asyncio.run(routes.meta_oauth_callback(
+                    request=request, code="dummy-code", state=raw_state,
+                    error=None, error_description=None, db=db,
+                ))
+            assert exc.value.status_code == 400
+    finally:
+        engine.dispose()
