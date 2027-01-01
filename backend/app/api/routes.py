@@ -646,6 +646,14 @@ def resolve_uncertain_schedule(
         ))
     elif payload.resolution == "not_published":
         sched.status = "failed"
+        if sched.quota_date:
+            quota = db.query(PublishQuota).filter(
+                PublishQuota.workspace_id == ws.id,
+                PublishQuota.quota_date == sched.quota_date,
+                PublishQuota.reserved_count > 0,
+            ).with_for_update().first()
+            if quota:
+                quota.reserved_count -= 1
         db.add(PublishLog(
             workspace_id=ws.id, schedule_id=sched.id, social_account_id=social.id,
             status="failed", error_message="أكد المشرف بعد التحقق أن المنشور غير موجود؛ يمكن إعادة المحاولة.",
@@ -920,37 +928,6 @@ def meta_connection_status(user: User = Depends(get_current_user), db: Session =
     return {"connected": True, "meta_user_id": connection.meta_user_id,
             "meta_user_name": connection.meta_user_name, "token_expires_at": connection.token_expires_at,
             "pages_linked_to_workspaces": count}
-
-
-@router.get("/meta/oauth/url")
-def meta_oauth_authorization_url(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    settings = get_settings()
-    if not all([settings.META_APP_ID, settings.META_APP_SECRET, settings.META_REDIRECT_URI]):
-        raise HTTPException(status_code=503, detail="إعدادات Meta OAuth غير مكتملة على الخادم")
-    raw_state = secrets.token_urlsafe(32)
-    db.add(MetaOAuthState(
-        state_hash=hashlib.sha256(raw_state.encode()).hexdigest(),
-        owner_user_id=user.id,
-        expires_at=datetime.now(timezone.utc) + timedelta(minutes=10),
-    ))
-    db.commit()
-    from urllib.parse import urlencode
-    query = urlencode({
-        "client_id": settings.META_APP_ID,
-        "redirect_uri": settings.META_REDIRECT_URI,
-        "state": raw_state,
-        "response_type": "code",
-        "scope": "pages_show_list,pages_read_engagement,pages_manage_posts",
-    })
-    response = JSONResponse({
-        "authorization_url": f"https://www.facebook.com/{settings.META_GRAPH_API_VERSION}/dialog/oauth?{query}"
-    })
-    response.set_cookie(
-        "athar_meta_oauth_state", raw_state,
-        max_age=600, httponly=True, secure=True, samesite="none",
-        path="/api/v1/meta/oauth",
-    )
-    return response
 
 
 @router.get("/meta/oauth/url")
