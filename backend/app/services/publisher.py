@@ -312,6 +312,16 @@ async def execute_schedule_item_detailed(
         db.commit()
         return False, f"تم بلوغ الحد اليومي للنشر ({workspace.daily_post_limit})", "", "daily_limit"
 
+    quota_row = db.query(PublishQuota).filter(PublishQuota.id == quota_reservation_id).first()
+    if quota_row is None:
+        db.query(PublishSchedule).filter(PublishSchedule.id == schedule.id).update(
+            {"status": "uncertain", "processing_started_at": None}, synchronize_session=False
+        )
+        db.commit()
+        return False, "تعذر توثيق حجز الحصة؛ أوقفنا المحاولة للمراجعة", "", "uncertain"
+    schedule.quota_date = quota_row.quota_date
+    db.commit()
+
     ok = False
     post_id = ""
     error_msg = ""
