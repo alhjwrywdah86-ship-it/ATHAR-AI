@@ -34,6 +34,7 @@ from app.db.models import (
     CardDesign,
     ContentItem,
     PublishLog,
+    PublishQuota,
     PublishSchedule,
     SocialAccount,
     User,
