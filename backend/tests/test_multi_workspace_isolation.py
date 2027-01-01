@@ -6,7 +6,8 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
 from app.api.routes import get_owned_workspace
-from app.db.models import Base, ContentItem, PublishSchedule, SocialAccount, User, Workspace
+from app.db.models import Base, ContentItem, PublishQuota, PublishSchedule, SocialAccount, User, Workspace
+from app.services.publisher import reserve_daily_publish_quota
 from app.services.publisher import run_due_schedules_tick
 
 
@@ -128,3 +129,62 @@ async def test_scheduler_ignores_paused_workspace(db):
     db.refresh(due)
     assert result["due"] == 0
     assert due.status == "pending"
+
+
+
+def test_daily_quota_is_reserved_atomically_and_limited_per_workspace(db):
+    owner = make_user(db, "quota@example.test")
+    workspace = make_workspace(db, owner, "Quota workspace")
+    workspace.daily_post_limit = 2
+    db.commit()
+
+    first = reserve_daily_publish_quota(db, workspace)
+    second = reserve_daily_publish_quota(db, workspace)
+    third = reserve_daily_publish_quota(db, workspace)
+
+    assert first is not None
+    assert second is not None
+    assert third is None
+    row = db.query(PublishQuota).filter(PublishQuota.workspace_id == workspace.id).one()
+    assert row.reserved_count == 2
+
+
+def test_stale_processing_job_becomes_uncertain_not_pending(db):
+    from datetime import datetime, timedelta, timezone
+    from app.services.publisher import recover_stale_processing_schedules
+
+    owner = make_user(db, "stale@example.test")
+    workspace = make_workspace(db, owner, "Stale workspace")
+    social = SocialAccount(
+        workspace_id=workspace.id,
+        platform="facebook",
+        page_id="987654321",
+        page_name="Test Page",
+        encrypted_access_token="unused",
+        connection_status="connected",
+    )
+    content = ContentItem(
+        workspace_id=workspace.id,
+        category="general",
+        title="Verified content",
+        body_text="A sufficiently long verified test body.",
+        verification_status="verified",
+    )
+    db.add_all([social, content])
+    db.flush()
+    schedule = PublishSchedule(
+        workspace_id=workspace.id,
+        content_id=content.id,
+        social_account_id=social.id,
+        scheduled_for=datetime.now(timezone.utc) - timedelta(hours=1),
+        recurrence_rule="once",
+        status="processing",
+        processing_started_at=datetime.now(timezone.utc) - timedelta(hours=1),
+    )
+    db.add(schedule)
+    db.commit()
+
+    recovered = recover_stale_processing_schedules(db, stale_after_seconds=300)
+    db.refresh(schedule)
+    assert recovered == 1
+    assert schedule.status == "uncertain"

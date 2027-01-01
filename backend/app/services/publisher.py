@@ -6,7 +6,9 @@ from typing import Dict, Optional, Set, Tuple
 from zoneinfo import ZoneInfo
 
 import httpx
-from sqlalchemy import asc, func
+from sqlalchemy import asc, func, update
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
@@ -15,6 +17,7 @@ from app.db.models import (
     CardDesign,
     ContentItem,
     PublishLog,
+    PublishQuota,
     PublishSchedule,
     SocialAccount,
     Workspace,
@@ -106,7 +109,7 @@ async def dispatch_to_meta(
         return False, "", "تعذر فك تشفير رمز الوصول الخاص بالصفحة"
 
     if not plain_token or plain_token == "PENDING_REAL_PAGE_TOKEN":
-        return False, "", "لم يتم حفظ رمز وصول حقيقي للصفحة بعد. يرجى إدخال رمز الوصول الممدد وحفظه أولاً."
+        return False, "", "META_REJECTED: لم يتم حفظ رمز وصول حقيقي للصفحة بعد. يرجى إدخال رمز الوصول الممدد وحفظه أولاً."
 
     if plain_token.startswith(("MOCK_", "TEST_", "DEMO_")):
         sim_id = f"{social.page_id}_{int(datetime.now(timezone.utc).timestamp())}"
@@ -137,10 +140,55 @@ async def dispatch_to_meta(
             payload = resp.json()
             if resp.status_code >= 400 or "error" in payload:
                 err_msg = payload.get("error", {}).get("message", f"Meta HTTP {resp.status_code}")
-                return False, "", err_msg
+                if resp.status_code >= 500:
+                    return False, "", f"META_UNCERTAIN: HTTP {resp.status_code}: {err_msg}"
+                return False, "", f"META_REJECTED: HTTP {resp.status_code}: {err_msg}"
             return True, payload.get("post_id") or payload.get("id") or "", ""
+    except (httpx.TimeoutException, httpx.TransportError) as exc:
+        return False, "", f"META_UNCERTAIN: {type(exc).__name__}: {exc}"
     except Exception as exc:
-        return False, "", str(exc)
+        return False, "", f"META_UNCERTAIN: {type(exc).__name__}: {exc}"
+
+
+def reserve_daily_publish_quota(db: Session, workspace: Workspace) -> Optional[str]:
+    """Atomically reserve one slot for this workspace's local calendar day."""
+    local_now = datetime.now(resolve_timezone(workspace.timezone))
+    local_today = local_now.date().isoformat()
+    today_start = local_now.replace(hour=0, minute=0, second=0, microsecond=0).astimezone(timezone.utc)
+    historical_successes = (
+        db.query(func.count(PublishLog.id))
+        .filter(
+            PublishLog.workspace_id == workspace.id,
+            PublishLog.status == "success",
+            PublishLog.published_at >= today_start,
+        )
+        .scalar() or 0
+    )
+    if historical_successes >= workspace.daily_post_limit:
+        return None
+    values = {
+        "workspace_id": workspace.id,
+        "quota_date": local_today,
+        "reserved_count": historical_successes + 1,
+    }
+    dialect = db.get_bind().dialect.name
+    if dialect == "postgresql":
+        stmt = pg_insert(PublishQuota).values(**values).on_conflict_do_update(
+            index_elements=[PublishQuota.workspace_id, PublishQuota.quota_date],
+            set_={"reserved_count": PublishQuota.reserved_count + 1},
+            where=PublishQuota.reserved_count < workspace.daily_post_limit,
+        ).returning(PublishQuota.id)
+    elif dialect == "sqlite":
+        stmt = sqlite_insert(PublishQuota).values(**values).on_conflict_do_update(
+            index_elements=[PublishQuota.workspace_id, PublishQuota.quota_date],
+            set_={"reserved_count": PublishQuota.reserved_count + 1},
+            where=PublishQuota.reserved_count < workspace.daily_post_limit,
+        ).returning(PublishQuota.id)
+    else:
+        raise RuntimeError("Atomic quota reservation is unsupported for this database dialect")
+    reservation_id = db.execute(stmt).scalar_one_or_none()
+    db.commit()
+    return reservation_id
 
 
 async def execute_schedule_item_detailed(
@@ -161,20 +209,6 @@ async def execute_schedule_item_detailed(
 
     if workspace.engine_status != "running":
         return False, "محرك النشر متوقف أو في حالة إيقاف مؤقت", "", "engine_paused"
-
-    today_start = get_workspace_today_start_utc(workspace.timezone)
-    today_count = (
-        db.query(func.count(PublishLog.id))
-        .filter(
-            PublishLog.workspace_id == workspace.id,
-            PublishLog.status == "success",
-            PublishLog.published_at >= today_start,
-        )
-        .scalar()
-        or 0
-    )
-    if today_count >= workspace.daily_post_limit:
-        return False, f"تم بلوغ الحد اليومي للنشر ({workspace.daily_post_limit})", "", "daily_limit"
 
     social = (
         db.query(SocialAccount)
@@ -249,9 +283,10 @@ async def execute_schedule_item_detailed(
         .filter(
             PublishSchedule.id == schedule.id,
             PublishSchedule.status == "pending",
-            PublishSchedule.workspace_id == Workspace.id,
-            Workspace.id == workspace.id,
-            Workspace.engine_status == "running",
+            PublishSchedule.workspace_id == workspace.id,
+            PublishSchedule.workspace_id == db.query(Workspace.id).filter(
+                Workspace.id == workspace.id, Workspace.engine_status == "running"
+            ).scalar_subquery(),
         )
         .update({"status": "processing"}, synchronize_session=False)
     )
@@ -259,6 +294,23 @@ async def execute_schedule_item_detailed(
     if claimed == 0:
         return False, "المهمة قيد المعالجة بالفعل", "", "already_claimed"
     db.refresh(schedule)
+
+    try:
+        quota_reservation_id = reserve_daily_publish_quota(db, workspace)
+    except Exception:
+        logger.exception("Daily quota reservation failed for schedule %s", schedule.id)
+        db.rollback()
+        db.query(PublishSchedule).filter(PublishSchedule.id == schedule.id).update(
+            {"status": "pending", "processing_started_at": None}, synchronize_session=False
+        )
+        db.commit()
+        return False, "تعذر حجز حصة النشر بأمان؛ لم يتم إرسال المنشور", "", "quota_backend_error"
+    if quota_reservation_id is None:
+        db.query(PublishSchedule).filter(PublishSchedule.id == schedule.id).update(
+            {"status": "pending", "processing_started_at": None}, synchronize_session=False
+        )
+        db.commit()
+        return False, f"تم بلوغ الحد اليومي للنشر ({workspace.daily_post_limit})", "", "daily_limit"
 
     ok = False
     post_id = ""
@@ -274,6 +326,7 @@ async def execute_schedule_item_detailed(
     finish_time = datetime.now(timezone.utc)
     if ok:
         schedule.status = "published"
+        schedule.processing_started_at = None
         content.publish_count += 1
         content.last_published_at = finish_time
         db.add(
@@ -314,8 +367,16 @@ async def execute_schedule_item_detailed(
         logger.info("Published schedule %s to page %s (post_id=%s)", schedule.id, social.page_id, post_id)
         return True, "تم النشر بنجاح", post_id, "published"
 
-    schedule.status = "failed"
+    uncertain = error_msg.startswith("META_UNCERTAIN:")
+    schedule.status = "uncertain" if uncertain else "failed"
+    schedule.processing_started_at = None
     schedule.retry_count += 1
+    if not uncertain:
+        # Release only a definitively rejected attempt. Ambiguous network/5xx
+        # outcomes retain the reservation to avoid exceeding the cap on retries.
+        db.query(PublishQuota).filter(PublishQuota.id == quota_reservation_id, PublishQuota.reserved_count > 0).update(
+            {"reserved_count": PublishQuota.reserved_count - 1}, synchronize_session=False
+        )
     db.add(
         PublishLog(
             workspace_id=workspace.id,
@@ -328,7 +389,7 @@ async def execute_schedule_item_detailed(
     )
     db.commit()
     logger.warning("Failed schedule %s for page %s: %s", schedule.id, social.page_id, error_msg)
-    return False, error_msg, "", "failed"
+    return False, error_msg, "", "uncertain" if uncertain else "failed"
 
 
 async def execute_schedule_item(
@@ -344,8 +405,52 @@ async def execute_schedule_item(
     return ok, msg, post_id
 
 
+def recover_stale_processing_schedules(db: Session, stale_after_seconds: int = 900) -> int:
+    """Move expired in-flight jobs to uncertain; never auto-retry a possibly published post."""
+    cutoff = datetime.now(timezone.utc) - timedelta(seconds=max(60, stale_after_seconds))
+    stale_ids = [
+        row.id for row in db.query(PublishSchedule.id).filter(
+            PublishSchedule.status == "processing",
+            PublishSchedule.processing_started_at.is_not(None),
+            PublishSchedule.processing_started_at < cutoff,
+        ).all()
+    ]
+    recovered = 0
+    for schedule_id in stale_ids:
+        schedule = db.query(PublishSchedule).filter(
+            PublishSchedule.id == schedule_id,
+            PublishSchedule.status == "processing",
+            PublishSchedule.processing_started_at < cutoff,
+        ).first()
+        if not schedule:
+            continue
+        claimed = db.query(PublishSchedule).filter(
+            PublishSchedule.id == schedule_id,
+            PublishSchedule.status == "processing",
+            PublishSchedule.processing_started_at < cutoff,
+        ).update(
+            {"status": "uncertain", "processing_started_at": None},
+            synchronize_session=False,
+        )
+        if not claimed:
+            continue
+        db.add(PublishLog(
+            workspace_id=schedule.workspace_id,
+            schedule_id=schedule.id,
+            social_account_id=schedule.social_account_id,
+            status="failed",
+            error_message="STALE_PROCESSING_UNCERTAIN: انقطع العامل أثناء النشر؛ تحقق من صفحة Facebook قبل أي إعادة محاولة.",
+            published_at=datetime.now(timezone.utc),
+        ))
+        recovered += 1
+    if recovered:
+        db.commit()
+    return recovered
+
+
 async def run_due_schedules_tick(db: Session, workspace_id: Optional[str] = None) -> Dict[str, int]:
     async with _TICK_LOCK:
+        recovered = recover_stale_processing_schedules(db)
         now = datetime.now(timezone.utc)
         query = (
             db.query(PublishSchedule, Workspace)
@@ -404,4 +509,5 @@ async def run_due_schedules_tick(db: Session, workspace_id: Optional[str] = None
             "published": published,
             "failed": failed,
             "skipped_daily_limit": skipped_daily_limit,
+            "recovered_uncertain": recovered,
         }

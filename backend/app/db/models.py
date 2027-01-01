@@ -149,7 +149,7 @@ class PublishSchedule(Base):
             name="ck_sched_recurrence",
         ),
         CheckConstraint(
-            "status IN ('pending', 'processing', 'published', 'failed', 'cancelled')",
+            "status IN ('pending', 'processing', 'published', 'failed', 'cancelled', 'uncertain')",
             name="ck_sched_status",
         ),
     )
@@ -163,6 +163,18 @@ class PublishSchedule(Base):
     recurrence_rule: Mapped[str] = mapped_column(String(32), default="once", nullable=False)
     status: Mapped[str] = mapped_column(String(24), default="pending", nullable=False)
     retry_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    processing_started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+
+
+class PublishQuota(Base):
+    __tablename__ = "publish_quotas"
+    __table_args__ = (UniqueConstraint("workspace_id", "quota_date", name="uq_publish_quota_workspace_date"),)
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=gen_uuid)
+    workspace_id: Mapped[str] = mapped_column(String(36), ForeignKey("workspaces.id", ondelete="CASCADE"), nullable=False, index=True)
+    quota_date: Mapped[str] = mapped_column(String(10), nullable=False)
+    reserved_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
 
 

@@ -1,6 +1,10 @@
 import asyncio
 import logging
+from pathlib import Path
 from contextlib import asynccontextmanager
+
+from alembic import command
+from alembic.config import Config
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
@@ -59,6 +63,10 @@ async def lifespan(_app: FastAPI):
     global _apscheduler, _fallback_task
     validate_runtime_security()
     init_db()
+    # Apply versioned, repeatable schema migrations after metadata creates missing tables.
+    alembic_cfg = Config(str(Path(__file__).resolve().parents[1] / "alembic.ini"))
+    alembic_cfg.set_main_option("script_location", str(Path(__file__).resolve().parents[1] / "migrations"))
+    command.upgrade(alembic_cfg, "head")
 
     if AsyncIOScheduler is not None and IntervalTrigger is not None:
         _apscheduler = AsyncIOScheduler(timezone="UTC")
