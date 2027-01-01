@@ -16,6 +16,16 @@ def upgrade():
     if "publish_schedule" not in tables:
         return
 
+    columns = {column["name"] for column in inspect(bind).get_columns("publish_schedule")}
+    required = {
+        "workspace_id", "social_account_id", "content_id", "card_design_id",
+        "scheduled_for", "recurrence_rule", "status",
+    }
+    # Some legacy migration fixtures intentionally contain only a partial
+    # schedule table. Defer this index until the complete application schema exists.
+    if not required.issubset(columns):
+        return
+
     # Keep the oldest active row in each duplicate group and quarantine the
     # extras before adding the unique index. Cancelled history is retained.
     bind.execute(text("""
@@ -36,6 +46,12 @@ def upgrade():
     """))
 
     existing = {item["name"] for item in inspect(bind).get_indexes("publish_schedule")}
+    if bind.dialect.name == "sqlite":
+        existing.update(
+            row[0] for row in bind.execute(
+                text("SELECT name FROM sqlite_master WHERE type='index'")
+            ).all()
+        )
     if INDEX_NAME not in existing:
         op.create_index(
             INDEX_NAME,
