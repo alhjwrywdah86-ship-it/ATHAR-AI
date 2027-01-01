@@ -1,4 +1,5 @@
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 import hashlib
@@ -9,6 +10,7 @@ from fastapi import HTTPException
 from alembic import command
 from alembic.config import Config
 from sqlalchemy import create_engine, inspect, text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import sessionmaker
 
 from app.db.models import (
@@ -36,7 +38,7 @@ def test_fresh_application_bootstrap_then_upgrade_is_repeatable(tmp_path, monkey
         command.upgrade(cfg, "head")
         inspector = inspect(engine)
         with engine.connect() as conn:
-            assert conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "20270101_0001"
+            assert conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "20270101_0002"
         assert "meta_oauth_states" in inspector.get_table_names()
         assert "meta_user_connections" in inspector.get_table_names()
         assert "publish_quotas" in inspector.get_table_names()
@@ -84,6 +86,9 @@ def test_legacy_database_upgrade_adds_missing_columns(tmp_path, monkeypatch):
         assert {"meta_oauth_states", "meta_user_connections", "publish_quotas"}.issubset(
             set(inspector.get_table_names())
         )
+        assert "uq_publish_schedule_active_dedupe" in {
+            item["name"] for item in inspector.get_indexes("publish_schedule")
+        }
     finally:
         engine.dispose()
         get_settings.cache_clear()
@@ -373,5 +378,154 @@ async def test_identical_schedule_request_is_rejected_without_creating_duplicate
                 await routes.create_schedule(payload, workspace, db)
             assert exc.value.status_code == 409
             assert db.query(PublishSchedule).filter(PublishSchedule.workspace_id == workspace.id).count() == 1
+    finally:
+        engine.dispose()
+
+
+
+def test_database_unique_index_rejects_duplicate_active_schedule_rows():
+    engine = create_engine("sqlite:///:memory:")
+    Base.metadata.create_all(engine)
+    factory = sessionmaker(bind=engine, expire_on_commit=False)
+    try:
+        with factory() as db:
+            owner = User(full_name="Unique Owner", email="unique-owner@example.test", password_hash="test")
+            db.add(owner)
+            db.flush()
+            ws = Workspace(owner_user_id=owner.id, name="Unique")
+            db.add(ws)
+            db.flush()
+            social = SocialAccount(
+                workspace_id=ws.id, platform="facebook", page_id="333333333",
+                page_name="Unique Page", encrypted_access_token="encrypted:test",
+                connection_status="connected",
+            )
+            db.add(social)
+            db.flush()
+            scheduled_for = datetime.now(timezone.utc) + timedelta(hours=3)
+            db.add(PublishSchedule(
+                workspace_id=ws.id, social_account_id=social.id,
+                scheduled_for=scheduled_for, recurrence_rule="once", status="pending",
+            ))
+            db.commit()
+            db.add(PublishSchedule(
+                workspace_id=ws.id, social_account_id=social.id,
+                scheduled_for=scheduled_for, recurrence_rule="once", status="pending",
+            ))
+            with pytest.raises(IntegrityError):
+                db.commit()
+            db.rollback()
+            assert db.query(PublishSchedule).filter(
+                PublishSchedule.workspace_id == ws.id, PublishSchedule.status == "pending"
+            ).count() == 1
+    finally:
+        engine.dispose()
+
+
+def test_atomic_daily_quota_reservation_under_parallel_sessions(tmp_path):
+    engine = create_engine(f"sqlite:///{tmp_path / 'parallel-quota.sqlite'}", connect_args={"timeout": 20})
+    Base.metadata.create_all(engine)
+    factory = sessionmaker(bind=engine, expire_on_commit=False)
+    try:
+        with factory() as db:
+            owner = User(full_name="Parallel Quota", email="parallel-quota@example.test", password_hash="test")
+            db.add(owner)
+            db.flush()
+            ws = Workspace(owner_user_id=owner.id, name="Parallel", daily_post_limit=1)
+            db.add(ws)
+            db.commit()
+            workspace_id = ws.id
+
+        def reserve_once():
+            with factory() as session:
+                workspace = session.get(Workspace, workspace_id)
+                return reserve_daily_publish_quota(session, workspace)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(lambda _: reserve_once(), range(2)))
+        assert sum(value is not None for value in results) == 1
+        with factory() as db:
+            quota = db.query(PublishQuota).filter(PublishQuota.workspace_id == workspace_id).one()
+            assert quota.reserved_count == 1
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_parallel_workers_publish_once_and_stale_recovery_keeps_quota(monkeypatch):
+    engine = create_engine("sqlite:///:memory:")
+    Base.metadata.create_all(engine)
+    factory = sessionmaker(bind=engine, expire_on_commit=False)
+    try:
+        with factory() as setup:
+            owner = User(full_name="Parallel Worker", email="parallel-worker@example.test", password_hash="test")
+            setup.add(owner)
+            setup.flush()
+            ws = Workspace(owner_user_id=owner.id, name="Worker", daily_post_limit=2)
+            setup.add(ws)
+            setup.flush()
+            social = SocialAccount(
+                workspace_id=ws.id, platform="facebook", page_id="222222222",
+                page_name="Worker Page", encrypted_access_token="encrypted:test",
+                connection_status="connected",
+            )
+            content = ContentItem(
+                workspace_id=ws.id, category="general", title="Verified worker content",
+                body_text="Test body", verification_status="verified",
+            )
+            setup.add_all([social, content])
+            setup.flush()
+            schedule = PublishSchedule(
+                workspace_id=ws.id, content_id=content.id, social_account_id=social.id,
+                scheduled_for=datetime.now(timezone.utc) - timedelta(minutes=1),
+                recurrence_rule="once", status="pending",
+            )
+            setup.add(schedule)
+            setup.commit()
+            schedule_id, workspace_id = schedule.id, ws.id
+
+        from app.services import publisher
+        calls = []
+
+        async def fake_dispatch(*args, **kwargs):
+            calls.append(1)
+            await asyncio.sleep(0.05)
+            return True, "test-post-1", ""
+
+        monkeypatch.setattr(publisher, "dispatch_to_meta", fake_dispatch)
+
+        async def worker():
+            with factory() as session:
+                return await publisher.execute_schedule_item_detailed(session, schedule_id)
+
+        outcomes = await asyncio.gather(worker(), worker())
+        assert len(calls) == 1
+        assert sum(result[3] == "already_claimed" for result in outcomes) == 1
+        with factory() as check:
+            row = check.get(PublishSchedule, schedule_id)
+            assert row.status == "published"
+            assert check.query(PublishLog).filter(
+                PublishLog.schedule_id == schedule_id, PublishLog.status == "success"
+            ).count() == 1
+
+        with factory() as db:
+            row = db.get(PublishSchedule, schedule_id)
+            quota_date = datetime.now(timezone.utc).date().isoformat()
+            row.status = "processing"
+            row.processing_started_at = datetime.now(timezone.utc) - timedelta(hours=1)
+            row.quota_date = quota_date
+            quota = PublishQuota(workspace_id=workspace_id, quota_date=quota_date, reserved_count=1)
+            db.add(quota)
+            db.commit()
+            assert recover_stale_processing_schedules(
+                db, stale_after_seconds=60, workspace_id=workspace_id
+            ) == 1
+            db.refresh(row)
+            db.refresh(quota)
+            assert row.status == "uncertain"
+            assert quota.reserved_count == 1
+            result = await publisher.execute_schedule_item_detailed(db, schedule_id)
+            assert result[3] == "already_claimed"
+            assert db.query(PublishLog).filter(PublishLog.schedule_id == schedule_id).count() == 2
     finally:
         engine.dispose()
