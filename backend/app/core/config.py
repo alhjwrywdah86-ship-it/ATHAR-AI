@@ -27,7 +27,11 @@ class Settings(BaseSettings):
     OPENAI_COMPATIBLE_MODEL: str = "gpt-4o-mini"
 
     STORAGE_PROVIDER: str = "local"  # local | s3
-    META_GRAPH_API_VERSION: str = "v21.0"
+    META_GRAPH_API_VERSION: str = "v27.0"
+    META_APP_ID: str = ""
+    META_APP_SECRET: str = ""
+    META_REDIRECT_URI: str = ""
+    META_OAUTH_FRONTEND_URL: str = "https://alhjwrywdah86-ship-it.github.io/ATHAR-AI/frontend/"
 
     SCHEDULER_INTERVAL_SECONDS: int = 60
     CRON_SECRET_KEY: str = ""

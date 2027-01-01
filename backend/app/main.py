@@ -63,7 +63,7 @@ async def lifespan(_app: FastAPI):
     global _apscheduler, _fallback_task
     validate_runtime_security()
     init_db()
-    # Apply versioned, repeatable schema migrations after metadata creates missing tables.
+    # Apply versioned schema migrations after creating missing tables, while upgrading old tables.
     alembic_cfg = Config(str(Path(__file__).resolve().parents[1] / "alembic.ini"))
     alembic_cfg.set_main_option("script_location", str(Path(__file__).resolve().parents[1] / "migrations"))
     command.upgrade(alembic_cfg, "head")

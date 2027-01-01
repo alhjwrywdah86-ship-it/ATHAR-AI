@@ -34,6 +34,7 @@
     processing: 'جاري النشر',
     published: 'منشور',
     failed: 'فشل',
+    uncertain: 'يحتاج التحقق من Facebook',
     cancelled: 'ملغي'
   };
 
@@ -1697,6 +1698,107 @@
       accCard.appendChild(accList);
     }
 
+    if (isLive) {
+      const metaCard = el('section', 'card card-gold form-stack');
+      metaCard.appendChild(el('h3', '', 'ربط Facebook المركزي — حساب شخصي واحد'));
+      metaCard.appendChild(el('p', 'meta-text', 'اربط حساب Facebook الشخصي مرة واحدة، ثم اختر الصفحات التي يديرها هذا الحساب وأضف كل صفحة إلى مساحة العمل الحالية. لا تحتاج إلى حسابات شخصية متعددة.'));
+      const metaStatus = el('div', 'meta-text', 'جارٍ التحقق من اتصال Meta...');
+      metaCard.appendChild(metaStatus);
+      const metaActions = el('div', 'btn-row');
+      const oauthBtn = el('button', 'btn btn-primary', 'ربط حساب Facebook الشخصي');
+      oauthBtn.type = 'button';
+      oauthBtn.addEventListener('click', async () => {
+        oauthBtn.disabled = true;
+        try {
+          const response = await window.AtharApi.request('/api/v1/meta/oauth/url');
+          if (!response.authorization_url) throw new Error('لم يُرجع الخادم رابط التفويض');
+          window.location.assign(response.authorization_url);
+        } catch (err) {
+          showToast(err.message || 'تعذر بدء ربط Facebook', true);
+          oauthBtn.disabled = false;
+        }
+      });
+      const refreshPagesBtn = el('button', 'btn btn-secondary', 'عرض صفحات الحساب');
+      refreshPagesBtn.type = 'button';
+      const pageList = el('div', 'form-stack');
+      pageList.style.gap = '10px';
+      const importBtn = el('button', 'btn btn-emerald', 'إضافة الصفحات المحددة إلى هذه المساحة');
+      importBtn.type = 'button';
+      importBtn.disabled = true;
+      const loadPages = async () => {
+        refreshPagesBtn.disabled = true;
+        pageList.replaceChildren(el('p', 'meta-text', 'جارٍ جلب الصفحات...'));
+        try {
+          const response = await window.AtharApi.request('/api/v1/meta/pages');
+          pageList.replaceChildren();
+          const pages = Array.isArray(response.pages) ? response.pages : [];
+          if (!pages.length) {
+            pageList.appendChild(el('p', 'meta-text', 'لم يعثر Facebook على صفحات متاحة لهذا الحساب.'));
+          }
+          pages.forEach((page) => {
+            const label = el('label', 'checkbox-row');
+            const check = el('input');
+            check.type = 'checkbox';
+            check.value = page.id;
+            check.dataset.pageName = page.name || page.id;
+            const textNode = el('span', '', (page.name || 'صفحة بدون اسم') + ' · ' + page.id);
+            const tasks = Array.isArray(page.tasks) ? page.tasks : [];
+            textNode.appendChild(el('small', 'meta-text', 'الصلاحيات: ' + (tasks.join('، ') || 'غير محددة')));
+            label.append(check, textNode);
+            pageList.appendChild(label);
+          });
+          importBtn.disabled = pages.length === 0;
+          pageList.dataset.loaded = 'true';
+        } catch (err) {
+          pageList.replaceChildren(el('p', 'alert-warning', err.message || 'تعذر جلب صفحات Facebook'));
+          importBtn.disabled = true;
+        } finally {
+          refreshPagesBtn.disabled = false;
+        }
+      };
+      refreshPagesBtn.addEventListener('click', loadPages);
+      importBtn.addEventListener('click', async () => {
+        const selected = Array.from(pageList.querySelectorAll('input[type="checkbox"]:checked')).map((node) => node.value);
+        if (!selected.length) {
+          showToast('حدد صفحة واحدة على الأقل', true);
+          return;
+        }
+        importBtn.disabled = true;
+        try {
+          const response = await window.AtharApi.request(
+            '/api/v1/workspaces/' + activeWorkspaceId + '/meta/pages/import',
+            { method: 'POST', body: JSON.stringify({ page_ids: selected }) }
+          );
+          const imported = Array.isArray(response.accounts) ? response.accounts : [];
+          accounts = window.AtharApi.sanitizeAccountRecords(
+            [...imported, ...accounts.filter((old) => !imported.some((fresh) => fresh.id === old.id || (fresh.page_id === old.page_id && fresh.platform === old.platform)))],
+            activeWorkspaceId
+          );
+          demo.accounts = accounts;
+          window.AtharApi.saveAccountsBackup(activeWorkspaceId, accounts);
+          renderConnectedPagesSection();
+          syncAccountDropdowns();
+          showToast('تم ربط ' + (response.saved || imported.length) + ' صفحة بهذه المساحة');
+          pageList.querySelectorAll('input[type="checkbox"]').forEach((node) => { node.checked = false; });
+        } catch (err) {
+          showToast(err.message || 'تعذر إضافة الصفحات المحددة', true);
+        } finally {
+          importBtn.disabled = false;
+        }
+      });
+      metaActions.append(oauthBtn, refreshPagesBtn);
+      metaCard.append(metaStatus, metaActions, pageList, importBtn);
+      wrap.appendChild(metaCard);
+      window.AtharApi.request('/api/v1/meta/connection').then((status) => {
+        metaStatus.textContent = status.connected
+          ? 'متصل بحساب Facebook: ' + (status.meta_user_name || status.meta_user_id) + ' · الصفحات المرتبطة بمساحاتك: ' + (status.pages_linked_to_workspaces || 0)
+          : 'لم يتم ربط حساب Facebook الشخصي بعد.';
+        oauthBtn.textContent = status.connected ? 'إعادة ربط / تحديث حساب Facebook' : 'ربط حساب Facebook الشخصي';
+      }).catch((err) => {
+        metaStatus.textContent = err.message || 'تعذر قراءة حالة اتصال Meta';
+      });
+    }
+
     wrap.appendChild(accCard);
 
     // Helper to keep test & schedule dropdowns synced in-place after connecting/deleting pages
@@ -2219,7 +2321,32 @@
         const actionCell = el('td');
         const rowBtns = el('div', 'btn-row');
 
-        if (s.status !== 'published') {
+        if (s.status === 'uncertain') {
+          const confirmedPublished = el('button', 'btn btn-primary btn-sm', 'تأكيد أنه منشور');
+          confirmedPublished.type = 'button';
+          confirmedPublished.addEventListener('click', async () => {
+            if (!window.confirm('تحقق أولاً من وجود المنشور في صفحة Facebook. هل تأكدت أنه منشور بالفعل؟')) return;
+            const postId = window.prompt('معرّف المنشور (اختياري):', '') || '';
+            try {
+              await window.AtharApi.request('/api/v1/workspaces/' + activeWorkspaceId + '/schedules/' + s.id + '/resolve-uncertain', { method: 'POST', body: JSON.stringify({ resolution: 'published', platform_post_id: postId }) });
+              showToast('تم تأكيد النشر وتحديث السجل');
+              await renderScheduler();
+            } catch (err) { showToast(err.message || 'تعذر تحديث الحالة', true); }
+          });
+          const confirmedNotPublished = el('button', 'btn btn-secondary btn-sm', 'تأكيد أنه لم ينشر');
+          confirmedNotPublished.type = 'button';
+          confirmedNotPublished.addEventListener('click', async () => {
+            if (!window.confirm('تحقق من الصفحة أولاً. هل تأكدت أن المنشور غير موجود؟')) return;
+            try {
+              await window.AtharApi.request('/api/v1/workspaces/' + activeWorkspaceId + '/schedules/' + s.id + '/resolve-uncertain', { method: 'POST', body: JSON.stringify({ resolution: 'not_published' }) });
+              showToast('تم تأكيد عدم النشر؛ أصبحت المهمة قابلة لإعادة المحاولة');
+              await renderScheduler();
+            } catch (err) { showToast(err.message || 'تعذر تحديث الحالة', true); }
+          });
+          rowBtns.append(confirmedPublished, confirmedNotPublished);
+        }
+
+        if (s.status !== 'published' && s.status !== 'uncertain') {
           const runBtn = el('button', 'btn btn-primary btn-sm', 'تنفيذ الآن');
           runBtn.type = 'button';
           runBtn.addEventListener('click', async () => {

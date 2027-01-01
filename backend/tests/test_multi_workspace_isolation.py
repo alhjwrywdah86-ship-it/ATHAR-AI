@@ -188,3 +188,43 @@ def test_stale_processing_job_becomes_uncertain_not_pending(db):
     db.refresh(schedule)
     assert recovered == 1
     assert schedule.status == "uncertain"
+
+
+def test_daily_quota_is_independent_per_workspace(db):
+    owner = make_user(db, "independent-quota@example.test")
+    first_workspace = make_workspace(db, owner, "First")
+    second_workspace = make_workspace(db, owner, "Second")
+    first_workspace.daily_post_limit = 1
+    second_workspace.daily_post_limit = 1
+    db.commit()
+
+    first_reservation = reserve_daily_publish_quota(db, first_workspace)
+    second_reservation = reserve_daily_publish_quota(db, second_workspace)
+    second_over_limit = reserve_daily_publish_quota(db, second_workspace)
+
+    assert first_reservation is not None
+    assert second_reservation is not None
+    assert second_over_limit is None
+
+
+def test_meta_oauth_state_and_central_connection_tables_exist(db):
+    from app.db.models import MetaOAuthState, MetaUserConnection
+
+    owner = make_user(db, "meta-oauth@example.test")
+    state = MetaOAuthState(
+        state_hash="a" * 64,
+        owner_user_id=owner.id,
+        expires_at=datetime.now(timezone.utc) + timedelta(minutes=10),
+    )
+    connection = MetaUserConnection(
+        owner_user_id=owner.id,
+        meta_user_id="meta-user-1",
+        meta_user_name="Test Account",
+        encrypted_user_access_token="encrypted-token-placeholder",
+        granted_scopes="pages_show_list,pages_read_engagement,pages_manage_posts",
+    )
+    db.add_all([state, connection])
+    db.commit()
+
+    assert db.query(MetaOAuthState).filter_by(owner_user_id=owner.id).count() == 1
+    assert db.query(MetaUserConnection).filter_by(owner_user_id=owner.id).count() == 1

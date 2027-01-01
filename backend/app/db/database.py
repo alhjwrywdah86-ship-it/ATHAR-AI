@@ -2,7 +2,7 @@ import json
 from datetime import datetime, timedelta, timezone
 from typing import Generator
 
-from sqlalchemy import create_engine, text
+from sqlalchemy import create_engine
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.config import get_settings
@@ -28,34 +28,8 @@ SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 
 
 def init_db() -> None:
+    """Create missing tables only; schema changes are applied through Alembic."""
     Base.metadata.create_all(bind=engine)
-    if settings.DATABASE_URL.startswith("sqlite"):
-        try:
-            with engine.begin() as conn:
-                cols = {
-                    row[1]
-                    for row in conn.execute(text("PRAGMA table_info(workspaces)")).fetchall()
-                }
-                if "deceased_name" not in cols:
-                    conn.execute(text("ALTER TABLE workspaces ADD COLUMN deceased_name VARCHAR(180) NOT NULL DEFAULT ''"))
-                if "contact_email" not in cols:
-                    conn.execute(text("ALTER TABLE workspaces ADD COLUMN contact_email VARCHAR(255) NOT NULL DEFAULT ''"))
-        except Exception:
-            pass
-    else:
-        try:
-            with engine.begin() as conn:
-                conn.execute(text("ALTER TABLE workspaces ADD COLUMN IF NOT EXISTS deceased_name VARCHAR(180) NOT NULL DEFAULT ''"))
-                conn.execute(text("ALTER TABLE workspaces ADD COLUMN IF NOT EXISTS contact_email VARCHAR(255) NOT NULL DEFAULT ''"))
-                conn.execute(text("ALTER TABLE publish_schedule DROP CONSTRAINT IF EXISTS ck_sched_recurrence"))
-                conn.execute(
-                    text(
-                        "ALTER TABLE publish_schedule ADD CONSTRAINT ck_sched_recurrence "
-                        "CHECK (recurrence_rule IN ('once', 'daily', 'weekly', 'fajr_adhkar', 'morning_adhkar', 'evening_adhkar', 'friday_special'))"
-                    )
-                )
-        except Exception:
-            pass
 
 
 def get_db() -> Generator[Session, None, None]:

@@ -6,7 +6,7 @@ from typing import Dict, Optional, Set, Tuple
 from zoneinfo import ZoneInfo
 
 import httpx
-from sqlalchemy import asc, func, update
+from sqlalchemy import and_, asc, case, func, or_, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
@@ -106,7 +106,7 @@ async def dispatch_to_meta(
     try:
         plain_token = decrypt_social_token(social.encrypted_access_token)
     except ValueError:
-        return False, "", "تعذر فك تشفير رمز الوصول الخاص بالصفحة"
+        return False, "", "META_REJECTED: تعذر فك تشفير رمز الوصول الخاص بالصفحة"
 
     if not plain_token or plain_token == "PENDING_REAL_PAGE_TOKEN":
         return False, "", "META_REJECTED: لم يتم حفظ رمز وصول حقيقي للصفحة بعد. يرجى إدخال رمز الوصول الممدد وحفظه أولاً."
@@ -175,13 +175,13 @@ def reserve_daily_publish_quota(db: Session, workspace: Workspace) -> Optional[s
     if dialect == "postgresql":
         stmt = pg_insert(PublishQuota).values(**values).on_conflict_do_update(
             index_elements=[PublishQuota.workspace_id, PublishQuota.quota_date],
-            set_={"reserved_count": PublishQuota.reserved_count + 1},
+            set_={"reserved_count": case((PublishQuota.reserved_count > historical_successes, PublishQuota.reserved_count), else_=historical_successes) + 1},
             where=PublishQuota.reserved_count < workspace.daily_post_limit,
         ).returning(PublishQuota.id)
     elif dialect == "sqlite":
         stmt = sqlite_insert(PublishQuota).values(**values).on_conflict_do_update(
             index_elements=[PublishQuota.workspace_id, PublishQuota.quota_date],
-            set_={"reserved_count": PublishQuota.reserved_count + 1},
+            set_={"reserved_count": case((PublishQuota.reserved_count > historical_successes, PublishQuota.reserved_count), else_=historical_successes) + 1},
             where=PublishQuota.reserved_count < workspace.daily_post_limit,
         ).returning(PublishQuota.id)
     else:
@@ -288,7 +288,7 @@ async def execute_schedule_item_detailed(
                 Workspace.id == workspace.id, Workspace.engine_status == "running"
             ).scalar_subquery(),
         )
-        .update({"status": "processing"}, synchronize_session=False)
+        .update({"status": "processing", "processing_started_at": datetime.now(timezone.utc)}, synchronize_session=False)
     )
     db.commit()
     if claimed == 0:
@@ -321,7 +321,7 @@ async def execute_schedule_item_detailed(
     except Exception as exc:
         logger.exception("Unexpected error publishing schedule %s: %s", schedule.id, exc)
         ok = False
-        error_msg = str(exc) or "حدث خطأ غير متوقع أثناء الإرسال إلى Meta"
+        error_msg = f"META_UNCERTAIN: {type(exc).__name__}: {exc}"
 
     finish_time = datetime.now(timezone.utc)
     if ok:
@@ -405,33 +405,30 @@ async def execute_schedule_item(
     return ok, msg, post_id
 
 
-def recover_stale_processing_schedules(db: Session, stale_after_seconds: int = 900) -> int:
-    """Move expired in-flight jobs to uncertain; never auto-retry a possibly published post."""
+def recover_stale_processing_schedules(db: Session, stale_after_seconds: int = 900, workspace_id: Optional[str] = None) -> int:
+    """Quarantine expired jobs; ambiguous Meta outcomes are never auto-retried."""
     cutoff = datetime.now(timezone.utc) - timedelta(seconds=max(60, stale_after_seconds))
-    stale_ids = [
-        row.id for row in db.query(PublishSchedule.id).filter(
-            PublishSchedule.status == "processing",
-            PublishSchedule.processing_started_at.is_not(None),
-            PublishSchedule.processing_started_at < cutoff,
-        ).all()
-    ]
+    stale_filter = or_(
+        PublishSchedule.processing_started_at < cutoff,
+        and_(PublishSchedule.processing_started_at.is_(None), PublishSchedule.created_at < cutoff),
+    )
+    base = db.query(PublishSchedule).filter(PublishSchedule.status == "processing", stale_filter)
+    if workspace_id:
+        base = base.filter(PublishSchedule.workspace_id == workspace_id)
+    stale_ids = [row.id for row in base.with_entities(PublishSchedule.id).all()]
     recovered = 0
     for schedule_id in stale_ids:
-        schedule = db.query(PublishSchedule).filter(
+        query = db.query(PublishSchedule).filter(
             PublishSchedule.id == schedule_id,
             PublishSchedule.status == "processing",
-            PublishSchedule.processing_started_at < cutoff,
-        ).first()
+            stale_filter,
+        )
+        if workspace_id:
+            query = query.filter(PublishSchedule.workspace_id == workspace_id)
+        schedule = query.first()
         if not schedule:
             continue
-        claimed = db.query(PublishSchedule).filter(
-            PublishSchedule.id == schedule_id,
-            PublishSchedule.status == "processing",
-            PublishSchedule.processing_started_at < cutoff,
-        ).update(
-            {"status": "uncertain", "processing_started_at": None},
-            synchronize_session=False,
-        )
+        claimed = query.update({"status": "uncertain", "processing_started_at": None}, synchronize_session=False)
         if not claimed:
             continue
         db.add(PublishLog(
@@ -439,7 +436,7 @@ def recover_stale_processing_schedules(db: Session, stale_after_seconds: int = 9
             schedule_id=schedule.id,
             social_account_id=schedule.social_account_id,
             status="failed",
-            error_message="STALE_PROCESSING_UNCERTAIN: انقطع العامل أثناء النشر؛ تحقق من صفحة Facebook قبل أي إعادة محاولة.",
+            error_message="STALE_PROCESSING_UNCERTAIN: انقطع العامل أثناء النشر؛ تحقق من صفحة Facebook قبل إعادة المحاولة.",
             published_at=datetime.now(timezone.utc),
         ))
         recovered += 1
@@ -450,7 +447,7 @@ def recover_stale_processing_schedules(db: Session, stale_after_seconds: int = 9
 
 async def run_due_schedules_tick(db: Session, workspace_id: Optional[str] = None) -> Dict[str, int]:
     async with _TICK_LOCK:
-        recovered = recover_stale_processing_schedules(db)
+        recovered = recover_stale_processing_schedules(db, workspace_id=workspace_id)
         now = datetime.now(timezone.utc)
         query = (
             db.query(PublishSchedule, Workspace)

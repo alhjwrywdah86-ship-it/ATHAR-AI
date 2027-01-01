@@ -192,3 +192,28 @@ class PublishLog(Base):
     status: Mapped[str] = mapped_column(String(20), nullable=False)
     error_message: Mapped[str] = mapped_column(Text, default="", nullable=False)
     published_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+
+
+class MetaUserConnection(Base):
+    """One Facebook personal-account OAuth connection shared by all owner workspaces."""
+    __tablename__ = "meta_user_connections"
+    __table_args__ = (UniqueConstraint("owner_user_id", name="uq_meta_connection_owner"),)
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=gen_uuid)
+    owner_user_id: Mapped[str] = mapped_column(String(36), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    meta_user_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    meta_user_name: Mapped[str] = mapped_column(String(180), default="", nullable=False)
+    encrypted_user_access_token: Mapped[str] = mapped_column(Text, nullable=False)
+    token_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    granted_scopes: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False)
+
+
+class MetaOAuthState(Base):
+    __tablename__ = "meta_oauth_states"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=gen_uuid)
+    state_hash: Mapped[str] = mapped_column(String(64), unique=True, nullable=False, index=True)
+    owner_user_id: Mapped[str] = mapped_column(String(36), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    consumed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)

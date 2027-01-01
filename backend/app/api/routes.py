@@ -1,4 +1,5 @@
 import csv
+import hashlib
 import io
 import json
 import re
@@ -8,9 +9,10 @@ from typing import List, Optional
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
+from fastapi.responses import JSONResponse, RedirectResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import AliasChoices, BaseModel, Field
-from sqlalchemy import and_, desc, func
+from sqlalchemy import and_, desc, func, update
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
@@ -37,6 +39,8 @@ from app.db.models import (
     User,
     VerificationLog,
     Workspace,
+    MetaOAuthState,
+    MetaUserConnection,
 )
 from app.services.publisher import (
     execute_schedule_item,
@@ -134,6 +138,15 @@ class SocialConnectRequest(BaseModel):
     page_id: str = ""
     page_name: str = ""
     access_token: str = ""
+
+
+class MetaPagesImportRequest(BaseModel):
+    page_ids: List[str] = Field(min_length=1, max_length=50)
+
+
+class UncertainResolutionRequest(BaseModel):
+    resolution: str
+    platform_post_id: str = ""
 
 
 class SocialTestPostRequest(BaseModel):
@@ -567,11 +580,20 @@ async def engine_control(
     if action == "retry_failed":
         if ws.engine_status != "running":
             raise HTTPException(status_code=409, detail="يجب تشغيل محرك هذه المساحة قبل إعادة المحاولة")
-        failed_ids = [row.id for row in db.query(PublishSchedule.id).filter(PublishSchedule.workspace_id == ws.id, PublishSchedule.status == "failed").all()]
+        failed_ids = [row.id for row in db.query(PublishSchedule.id).filter(
+            PublishSchedule.workspace_id == ws.id,
+            PublishSchedule.status == "failed",
+            PublishSchedule.retry_count < 3,
+        ).order_by(PublishSchedule.scheduled_for.asc()).limit(20).all()]
         retried = 0
         succeeded = 0
         for schedule_id in failed_ids:
-            claimed = (db.query(PublishSchedule).filter(PublishSchedule.id == schedule_id, PublishSchedule.workspace_id == ws.id, PublishSchedule.status == "failed").update({"status": "pending"}, synchronize_session=False))
+            claimed = db.query(PublishSchedule).filter(
+                PublishSchedule.id == schedule_id,
+                PublishSchedule.workspace_id == ws.id,
+                PublishSchedule.status == "failed",
+                PublishSchedule.retry_count < 3,
+            ).update({"status": "pending", "processing_started_at": None}, synchronize_session=False)
             db.commit()
             if not claimed:
                 continue
@@ -579,8 +601,61 @@ async def engine_control(
             ok, _, _ = await execute_schedule_item(db, schedule_id)
             if ok:
                 succeeded += 1
-        return {"retried": retried, "succeeded": succeeded, "message": f"تمت إعادة محاولة {retried} مهمة"}
+            else:
+                current = db.get(PublishSchedule, schedule_id)
+                if current and current.status == "pending":
+                    break
+        return {"retried": retried, "succeeded": succeeded, "message": f"تمت معالجة {retried} مهمة (بحد أقصى 3 محاولات لكل مهمة)"}
     raise HTTPException(status_code=400, detail="أمر المحرك غير معروف")
+
+
+@router.post("/workspaces/{workspace_id}/schedules/{schedule_id}/resolve-uncertain")
+def resolve_uncertain_schedule(
+    schedule_id: str,
+    payload: UncertainResolutionRequest,
+    ws: Workspace = Depends(get_owned_workspace),
+    db: Session = Depends(get_db),
+):
+    sched = db.query(PublishSchedule).filter(
+        PublishSchedule.id == schedule_id,
+        PublishSchedule.workspace_id == ws.id,
+        PublishSchedule.status == "uncertain",
+    ).first()
+    if not sched:
+        raise HTTPException(status_code=404, detail="المهمة غير موجودة أو ليست في حالة تحتاج التحقق")
+    social = db.query(SocialAccount).filter(
+        SocialAccount.id == sched.social_account_id,
+        SocialAccount.workspace_id == ws.id,
+    ).first()
+    if not social:
+        raise HTTPException(status_code=409, detail="الصفحة المرتبطة بالمهمة لم تعد موجودة")
+    now = datetime.now(timezone.utc)
+    if payload.resolution == "published":
+        sched.status = "published"
+        if sched.content_id:
+            content = db.query(ContentItem).filter(
+                ContentItem.id == sched.content_id, ContentItem.workspace_id == ws.id
+            ).first()
+            if content:
+                content.publish_count += 1
+                content.last_published_at = now
+        db.add(PublishLog(
+            workspace_id=ws.id, schedule_id=sched.id, social_account_id=social.id,
+            platform_post_id=payload.platform_post_id.strip(), status="success",
+            error_message="تم تأكيد النشر يدوياً بعد مراجعة صفحة Facebook.", published_at=now,
+        ))
+    elif payload.resolution == "not_published":
+        sched.status = "failed"
+        db.add(PublishLog(
+            workspace_id=ws.id, schedule_id=sched.id, social_account_id=social.id,
+            status="failed", error_message="أكد المشرف بعد التحقق أن المنشور غير موجود؛ يمكن إعادة المحاولة.",
+            published_at=now,
+        ))
+    else:
+        raise HTTPException(status_code=422, detail="resolution يجب أن تكون published أو not_published")
+    sched.processing_started_at = None
+    db.commit()
+    return {"resolved": True, "status": sched.status, "message": "تم تحديث الحالة بناءً على تأكيد المشرف"}
 
 
 # --- 2. Content Library ---
@@ -827,6 +902,257 @@ def create_card(
     db.commit()
     db.refresh(card)
     return {"card": card}
+
+
+# --- Central Meta OAuth: one personal Facebook login for all owner workspaces ---
+def _meta_graph_url(path: str) -> str:
+    return f"https://graph.facebook.com/{get_settings().META_GRAPH_API_VERSION}/{path.lstrip('/')}"
+
+
+@router.get("/meta/connection")
+def meta_connection_status(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    connection = db.query(MetaUserConnection).filter(MetaUserConnection.owner_user_id == user.id).first()
+    if not connection:
+        return {"connected": False, "pages": 0}
+    count = db.query(func.count(SocialAccount.id)).join(
+        Workspace, Workspace.id == SocialAccount.workspace_id
+    ).filter(Workspace.owner_user_id == user.id, SocialAccount.platform == "facebook").scalar() or 0
+    return {"connected": True, "meta_user_id": connection.meta_user_id,
+            "meta_user_name": connection.meta_user_name, "token_expires_at": connection.token_expires_at,
+            "pages_linked_to_workspaces": count}
+
+
+@router.get("/meta/oauth/url")
+def meta_oauth_authorization_url(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    settings = get_settings()
+    if not all([settings.META_APP_ID, settings.META_APP_SECRET, settings.META_REDIRECT_URI]):
+        raise HTTPException(status_code=503, detail="إعدادات Meta OAuth غير مكتملة على الخادم")
+    raw_state = secrets.token_urlsafe(32)
+    db.add(MetaOAuthState(
+        state_hash=hashlib.sha256(raw_state.encode()).hexdigest(),
+        owner_user_id=user.id,
+        expires_at=datetime.now(timezone.utc) + timedelta(minutes=10),
+    ))
+    db.commit()
+    from urllib.parse import urlencode
+    query = urlencode({
+        "client_id": settings.META_APP_ID,
+        "redirect_uri": settings.META_REDIRECT_URI,
+        "state": raw_state,
+        "response_type": "code",
+        "scope": "pages_show_list,pages_read_engagement,pages_manage_posts",
+    })
+    response = JSONResponse({
+        "authorization_url": f"https://www.facebook.com/{settings.META_GRAPH_API_VERSION}/dialog/oauth?{query}"
+    })
+    response.set_cookie(
+        "athar_meta_oauth_state", raw_state,
+        max_age=600, httponly=True, secure=True, samesite="none",
+        path="/api/v1/meta/oauth",
+    )
+    return response
+
+
+@router.get("/meta/oauth/start")
+def meta_oauth_start(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    settings = get_settings()
+    if not all([settings.META_APP_ID, settings.META_APP_SECRET, settings.META_REDIRECT_URI]):
+        raise HTTPException(status_code=503, detail="إعدادات Meta OAuth غير مكتملة على الخادم")
+    raw_state = secrets.token_urlsafe(32)
+    db.add(MetaOAuthState(
+        state_hash=hashlib.sha256(raw_state.encode()).hexdigest(),
+        owner_user_id=user.id,
+        expires_at=datetime.now(timezone.utc) + timedelta(minutes=10),
+    ))
+    db.commit()
+    from urllib.parse import urlencode
+    query = urlencode({
+        "client_id": settings.META_APP_ID,
+        "redirect_uri": settings.META_REDIRECT_URI,
+        "state": raw_state,
+        "response_type": "code",
+        "scope": "pages_show_list,pages_read_engagement,pages_manage_posts",
+    })
+    return RedirectResponse(f"https://www.facebook.com/{settings.META_GRAPH_API_VERSION}/dialog/oauth?{query}", status_code=302)
+
+
+@router.get("/meta/oauth/callback")
+async def meta_oauth_callback(
+    request: Request,
+    code: Optional[str] = Query(default=None),
+    state: Optional[str] = Query(default=None),
+    error: Optional[str] = Query(default=None),
+    error_description: Optional[str] = Query(default=None),
+    db: Session = Depends(get_db),
+):
+    from urllib.parse import urlencode
+    settings = get_settings()
+    frontend = settings.META_OAUTH_FRONTEND_URL.rstrip("/") + "/"
+    if error:
+        response = RedirectResponse(frontend + "?" + urlencode({"meta_oauth": "error", "reason": error_description or error}))
+        response.delete_cookie("athar_meta_oauth_state", path="/api/v1/meta/oauth")
+        return response
+    if not code or not state:
+        raise HTTPException(status_code=400, detail="استجابة OAuth ناقصة")
+    if request is None or not secrets.compare_digest(request.cookies.get("athar_meta_oauth_state", ""), state):
+        raise HTTPException(status_code=400, detail="تعذر التحقق من جلسة المتصفح؛ أعد بدء ربط Facebook من داخل المنصة")
+    now = datetime.now(timezone.utc)
+    state_hash = hashlib.sha256(state.encode()).hexdigest()
+    claimed = db.query(MetaOAuthState).filter(
+        MetaOAuthState.state_hash == state_hash,
+        MetaOAuthState.consumed_at.is_(None),
+        MetaOAuthState.expires_at > now,
+    ).update({"consumed_at": now}, synchronize_session=False)
+    if not claimed:
+        raise HTTPException(status_code=400, detail="حالة OAuth غير صالحة أو منتهية أو سبق استخدامها")
+    state_row = db.query(MetaOAuthState).filter(MetaOAuthState.state_hash == state_hash).first()
+    db.commit()
+    if not all([settings.META_APP_ID, settings.META_APP_SECRET, settings.META_REDIRECT_URI]):
+        raise HTTPException(status_code=503, detail="إعدادات Meta OAuth غير مكتملة")
+    async with httpx.AsyncClient(timeout=25.0) as client:
+        token_resp = await client.get(_meta_graph_url("oauth/access_token"), params={
+            "client_id": settings.META_APP_ID, "client_secret": settings.META_APP_SECRET,
+            "redirect_uri": settings.META_REDIRECT_URI, "code": code,
+        })
+        token_data = token_resp.json()
+        if token_resp.status_code >= 400 or not token_data.get("access_token"):
+            raise HTTPException(status_code=502, detail="فشل استبدال رمز OAuth")
+        long_resp = await client.get(_meta_graph_url("oauth/access_token"), params={
+            "grant_type": "fb_exchange_token", "client_id": settings.META_APP_ID,
+            "client_secret": settings.META_APP_SECRET, "fb_exchange_token": token_data["access_token"],
+        })
+        long_data = long_resp.json()
+        if long_resp.status_code >= 400 or not long_data.get("access_token"):
+            raise HTTPException(status_code=502, detail="فشل الحصول على رمز Meta طويل الأجل")
+        user_token = long_data["access_token"]
+        me_resp = await client.get(_meta_graph_url("me"), params={"fields": "id,name", "access_token": user_token})
+        me = me_resp.json()
+        if me_resp.status_code >= 400 or not me.get("id"):
+            raise HTTPException(status_code=502, detail="تعذر التحقق من حساب Facebook")
+        permissions_resp = await client.get(_meta_graph_url("me/permissions"), params={"access_token": user_token})
+        permissions_data = permissions_resp.json()
+        if permissions_resp.status_code >= 400 or "error" in permissions_data:
+            raise HTTPException(status_code=502, detail="تعذر التحقق من صلاحيات Facebook")
+        granted = {
+            item.get("permission") for item in permissions_data.get("data", [])
+            if item.get("status") == "granted"
+        }
+        required = {"pages_show_list", "pages_read_engagement", "pages_manage_posts"}
+        if not required.issubset(granted):
+            raise HTTPException(status_code=403, detail="لم يمنح Facebook جميع الصلاحيات المطلوبة لإدارة الصفحات والنشر")
+    expires_in = int(long_data.get("expires_in") or 0)
+    token_expiry = now + timedelta(seconds=expires_in) if expires_in > 0 else None
+    connection = db.query(MetaUserConnection).filter(
+        MetaUserConnection.owner_user_id == state_row.owner_user_id
+    ).first()
+    if connection is None:
+        connection = MetaUserConnection(
+            owner_user_id=state_row.owner_user_id, meta_user_id=str(me["id"]),
+            meta_user_name=str(me.get("name") or ""),
+            encrypted_user_access_token=encrypt_social_token(user_token),
+            token_expires_at=token_expiry,
+            granted_scopes=",".join(sorted(granted)),
+        )
+        db.add(connection)
+    else:
+        connection.meta_user_id = str(me["id"])
+        connection.meta_user_name = str(me.get("name") or "")
+        connection.encrypted_user_access_token = encrypt_social_token(user_token)
+        connection.token_expires_at = token_expiry
+        connection.granted_scopes = ",".join(sorted(granted))
+    db.commit()
+    response = RedirectResponse(frontend + "?" + urlencode({"meta_oauth": "connected"}), status_code=302)
+    response.delete_cookie("athar_meta_oauth_state", path="/api/v1/meta/oauth")
+    return response
+
+
+async def _load_meta_pages(connection: MetaUserConnection) -> list[dict]:
+    if connection.token_expires_at:
+        expiry = connection.token_expires_at
+        if expiry.tzinfo is None:
+            expiry = expiry.replace(tzinfo=timezone.utc)
+        if expiry <= datetime.now(timezone.utc):
+            raise HTTPException(status_code=409, detail="انتهت صلاحية اتصال Facebook؛ أعد الربط")
+    try:
+        user_token = decrypt_social_token(connection.encrypted_user_access_token)
+    except ValueError as exc:
+        raise HTTPException(status_code=500, detail="تعذر فك تشفير اتصال Meta؛ تحقق من TOKEN_ENCRYPTION_KEY") from exc
+    pages: list[dict] = []
+    url = _meta_graph_url("me/accounts")
+    params = {"fields": "id,name,access_token,tasks", "limit": "100", "access_token": user_token}
+    async with httpx.AsyncClient(timeout=25.0) as client:
+        for _ in range(10):
+            response = await client.get(url, params=params)
+            data = response.json()
+            if response.status_code >= 400 or "error" in data:
+                message = data.get("error", {}).get("message", f"Meta HTTP {response.status_code}")
+                raise HTTPException(status_code=502, detail=f"تعذر جلب صفحات Facebook: {message}")
+            pages.extend(data.get("data", []))
+            next_url = (data.get("paging") or {}).get("next")
+            if not next_url:
+                break
+            if not next_url.startswith("https://graph.facebook.com/"):
+                raise HTTPException(status_code=502, detail="رابط ترقيم صفحات Meta غير موثوق")
+            url, params = next_url, None
+    return pages
+
+
+@router.get("/meta/pages")
+async def meta_list_pages(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    connection = db.query(MetaUserConnection).filter(MetaUserConnection.owner_user_id == user.id).first()
+    if not connection:
+        raise HTTPException(status_code=409, detail="اربط حساب Facebook الشخصي أولاً")
+    pages = await _load_meta_pages(connection)
+    return {"pages": [{"id": str(p.get("id") or ""), "name": str(p.get("name") or ""),
+                       "tasks": p.get("tasks") or []} for p in pages if p.get("id")]}
+
+
+@router.post("/workspaces/{workspace_id}/meta/pages/import")
+async def meta_import_pages(
+    payload: MetaPagesImportRequest,
+    ws: Workspace = Depends(get_owned_workspace),
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    connection = db.query(MetaUserConnection).filter(MetaUserConnection.owner_user_id == user.id).first()
+    if not connection:
+        raise HTTPException(status_code=409, detail="اربط حساب Facebook الشخصي أولاً")
+    requested = {str(v).strip() for v in payload.page_ids if str(v).strip()}
+    if not requested or any(not v.isdigit() for v in requested):
+        raise HTTPException(status_code=422, detail="معرّفات الصفحات يجب أن تكون رقمية")
+    pages = await _load_meta_pages(connection)
+    available = {str(p.get("id")): p for p in pages if p.get("id")}
+    if requested - set(available):
+        raise HTTPException(status_code=403, detail="بعض الصفحات غير متاحة للحساب الشخصي المرتبط")
+    result = []
+    for page_id in sorted(requested):
+        page = available[page_id]
+        page_token = str(page.get("access_token") or "")
+        tasks = set(page.get("tasks") or [])
+        if not page_token or not ({"CREATE_CONTENT", "MANAGE"} & tasks):
+            raise HTTPException(status_code=403, detail=f"لا تتوفر صلاحية النشر للصفحة {page.get('name') or page_id}")
+        account = db.query(SocialAccount).filter(
+            SocialAccount.workspace_id == ws.id, SocialAccount.platform == "facebook",
+            SocialAccount.page_id == page_id,
+        ).first()
+        if account is None:
+            account = SocialAccount(
+                workspace_id=ws.id, platform="facebook", page_id=page_id,
+                page_name=str(page.get("name") or page_id),
+                encrypted_access_token=encrypt_social_token(page_token),
+                token_expires_at=connection.token_expires_at, connection_status="connected",
+            )
+            db.add(account)
+        else:
+            account.page_name = str(page.get("name") or page_id)
+            account.encrypted_access_token = encrypt_social_token(page_token)
+            account.token_expires_at = connection.token_expires_at
+            account.connection_status = "connected"
+        db.flush()
+        result.append(serialize_social_account(account))
+    db.commit()
+    return {"saved": len(result), "accounts": result,
+            "message": "تم ربط الصفحات المحددة بهذه المساحة من حساب Facebook الشخصي المركزي"}
 
 
 # --- 5. Social Accounts ---

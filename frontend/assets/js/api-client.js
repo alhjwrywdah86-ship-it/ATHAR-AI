@@ -210,7 +210,7 @@
     const fetchOpts = Object.assign(
       method === 'GET' ? { cache: 'no-store' } : {},
       options,
-      { headers }
+      { headers, credentials: 'include' }
     );
     const resp = await fetch(base + cleanPath, fetchOpts);
     const data = await resp.json().catch(() => ({}));
