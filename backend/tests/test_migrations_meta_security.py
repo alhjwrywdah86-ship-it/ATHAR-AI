@@ -41,6 +41,7 @@ def test_fresh_application_bootstrap_then_upgrade_is_repeatable(tmp_path, monkey
         assert "meta_user_connections" in inspector.get_table_names()
         assert "publish_quotas" in inspector.get_table_names()
         assert "processing_started_at" in {c["name"] for c in inspector.get_columns("publish_schedule")}
+        assert "uq_publish_schedule_active_dedupe" in {i["name"] for i in inspector.get_indexes("publish_schedule")}
     finally:
         engine.dispose()
         get_settings.cache_clear()
