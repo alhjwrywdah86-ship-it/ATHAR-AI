@@ -1091,6 +1091,36 @@ async def meta_oauth_callback(
     return response
 
 
+async def _debug_meta_token(client: httpx.AsyncClient, token: str) -> dict:
+    """Validate a user/page token against this Meta app without exposing it."""
+    settings = get_settings()
+    if not settings.META_APP_ID or not settings.META_APP_SECRET:
+        raise HTTPException(status_code=503, detail="إعدادات تطبيق Meta غير مكتملة")
+    response = await client.get(
+        _meta_graph_url("debug_token"),
+        params={
+            "input_token": token,
+            "access_token": f"{settings.META_APP_ID}|{settings.META_APP_SECRET}",
+        },
+    )
+    payload = response.json()
+    data = payload.get("data") or {}
+    if response.status_code >= 400 or "error" in payload or not data.get("is_valid"):
+        raise HTTPException(status_code=401, detail="رمز الوصول غير صالح أو لم يعد مقبولاً من Meta")
+    if str(data.get("app_id") or "") != str(settings.META_APP_ID):
+        raise HTTPException(status_code=403, detail="رمز الوصول لا يتبع تطبيق Meta المرتبط بالمنصة")
+    return data
+
+
+def _meta_token_expiry(debug_data: dict) -> Optional[datetime]:
+    expiries = [
+        int(debug_data.get(key) or 0)
+        for key in ("expires_at", "data_access_expires_at")
+        if int(debug_data.get(key) or 0) > 0
+    ]
+    return datetime.fromtimestamp(min(expiries), tz=timezone.utc) if expiries else None
+
+
 async def _load_meta_pages(connection: MetaUserConnection) -> list[dict]:
     granted_scopes = {
         scope.strip() for scope in (connection.granted_scopes or "").split(",") if scope.strip()
@@ -1181,6 +1211,12 @@ async def meta_import_pages(
         tasks = set(page.get("tasks") or [])
         if not page_token or not ({"CREATE_CONTENT", "MANAGE"} & tasks):
             raise HTTPException(status_code=403, detail=f"لا تتوفر صلاحية النشر للصفحة {page.get('name') or page_id}")
+        async with httpx.AsyncClient(timeout=20.0) as token_client:
+            page_debug = await _debug_meta_token(token_client, page_token)
+        page_scopes = set(page_debug.get("scopes") or [])
+        if not {"pages_show_list", "pages_read_engagement", "pages_manage_posts"}.issubset(page_scopes):
+            raise HTTPException(status_code=403, detail=f"رمز الصفحة {page.get('name') or page_id} لا يحمل صلاحيات الإدارة والنشر المطلوبة")
+        page_expiry = _meta_token_expiry(page_debug)
         account = db.query(SocialAccount).filter(
             SocialAccount.workspace_id == ws.id, SocialAccount.platform == "facebook",
             SocialAccount.page_id == page_id,
@@ -1190,19 +1226,139 @@ async def meta_import_pages(
                 workspace_id=ws.id, platform="facebook", page_id=page_id,
                 page_name=str(page.get("name") or page_id),
                 encrypted_access_token=encrypt_social_token(page_token),
-                token_expires_at=connection.token_expires_at, connection_status="connected",
+                token_expires_at=page_expiry, connection_status="connected",
             )
             db.add(account)
         else:
             account.page_name = str(page.get("name") or page_id)
             account.encrypted_access_token = encrypt_social_token(page_token)
-            account.token_expires_at = connection.token_expires_at
+            account.token_expires_at = page_expiry
             account.connection_status = "connected"
         db.flush()
         result.append(serialize_social_account(account))
     db.commit()
     return {"saved": len(result), "accounts": result,
             "message": "تم ربط الصفحات المحددة بهذه المساحة من حساب Facebook الشخصي المركزي"}
+
+
+
+@router.post("/meta/token/refresh")
+async def meta_refresh_tokens(
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Refresh the central long-lived user token and all already-linked page tokens atomically."""
+    settings = get_settings()
+    if not all([settings.META_APP_ID, settings.META_APP_SECRET]):
+        raise HTTPException(status_code=503, detail="إعدادات تطبيق Meta غير مكتملة")
+    connection = db.query(MetaUserConnection).filter(
+        MetaUserConnection.owner_user_id == user.id
+    ).first()
+    if not connection:
+        raise HTTPException(status_code=409, detail="لا يوجد اتصال Facebook لتجديده")
+    try:
+        current_user_token = decrypt_social_token(connection.encrypted_user_access_token)
+    except ValueError as exc:
+        raise HTTPException(status_code=500, detail="تعذر فك تشفير اتصال Meta؛ تحقق من TOKEN_ENCRYPTION_KEY") from exc
+
+    now = datetime.now(timezone.utc)
+    if connection.token_expires_at:
+        expiry = connection.token_expires_at
+        if expiry.tzinfo is None:
+            expiry = expiry.replace(tzinfo=timezone.utc)
+        if expiry <= now:
+            raise HTTPException(status_code=409, detail="انتهت صلاحية الحساب الشخصي؛ أعد التفويض عبر Facebook OAuth")
+
+    linked_pages = db.query(SocialAccount).join(
+        Workspace, Workspace.id == SocialAccount.workspace_id
+    ).filter(
+        Workspace.owner_user_id == user.id,
+        SocialAccount.platform == "facebook",
+        SocialAccount.connection_status != "disconnected",
+    ).all()
+
+    try:
+        async with httpx.AsyncClient(timeout=25.0) as client:
+            current_debug = await _debug_meta_token(client, current_user_token)
+            refresh_resp = await client.get(_meta_graph_url("oauth/access_token"), params={
+                "grant_type": "fb_exchange_token",
+                "client_id": settings.META_APP_ID,
+                "client_secret": settings.META_APP_SECRET,
+                "fb_exchange_token": current_user_token,
+            })
+            refresh_data = refresh_resp.json()
+            if refresh_resp.status_code >= 400 or not refresh_data.get("access_token"):
+                raise HTTPException(status_code=502, detail="تعذر تجديد رمز الحساب الشخصي؛ أعد التفويض عبر Facebook")
+            refreshed_user_token = str(refresh_data["access_token"])
+            refreshed_debug = await _debug_meta_token(client, refreshed_user_token)
+            me_resp = await client.get(_meta_graph_url("me"), params={
+                "fields": "id,name", "access_token": refreshed_user_token,
+            })
+            me_data = me_resp.json()
+            if me_resp.status_code >= 400 or not me_data.get("id"):
+                raise HTTPException(status_code=502, detail="تعذر التحقق من الحساب بعد تجديد الرمز")
+            _assert_single_meta_identity(connection, str(me_data["id"]))
+            if str(refreshed_debug.get("user_id") or me_data["id"]) != str(connection.meta_user_id):
+                raise HTTPException(status_code=409, detail="تغيرت هوية حساب Facebook؛ لم تُحدّث أي رموز للصفحات")
+
+            permissions_resp = await client.get(_meta_graph_url("me/permissions"), params={
+                "access_token": refreshed_user_token,
+            })
+            permissions_data = permissions_resp.json()
+            if permissions_resp.status_code >= 400 or "error" in permissions_data:
+                raise HTTPException(status_code=502, detail="تعذر التحقق من صلاحيات الحساب بعد التجديد")
+            granted = {
+                item.get("permission") for item in permissions_data.get("data", [])
+                if item.get("status") == "granted"
+            }
+            if not REQUIRED_META_PAGE_SCOPES.issubset(granted):
+                raise HTTPException(status_code=403, detail="فقد الحساب بعض صلاحيات إدارة الصفحات؛ أعد التفويض")
+            temp_connection = type("MetaConnectionSnapshot", (), {
+                "encrypted_user_access_token": encrypt_social_token(refreshed_user_token),
+                "granted_scopes": ",".join(sorted(granted)),
+                "token_expires_at": _meta_token_expiry(refreshed_debug),
+            })()
+            pages = await _load_meta_pages(temp_connection)
+            available = {str(page.get("id")): page for page in pages if page.get("id")}
+            updates = []
+            for account in linked_pages:
+                page = available.get(str(account.page_id))
+                if not page or not page.get("access_token"):
+                    raise HTTPException(
+                        status_code=409,
+                        detail="تعذر العثور على إحدى الصفحات المرتبطة أو تجديد رمزها؛ لم يتم تغيير أي رمز محفوظ",
+                    )
+                page_token = str(page["access_token"])
+                if not ({"CREATE_CONTENT", "MANAGE"} & set(page.get("tasks") or [])):
+                    raise HTTPException(status_code=403, detail=f"فقدت الصفحة {account.page_name} صلاحية النشر")
+                page_debug = await _debug_meta_token(client, page_token)
+                page_scopes = set(page_debug.get("scopes") or [])
+                if not {"pages_show_list", "pages_read_engagement", "pages_manage_posts"}.issubset(page_scopes):
+                    raise HTTPException(status_code=403, detail=f"رمز الصفحة {account.page_name} لا يحمل الصلاحيات المطلوبة")
+                updates.append((account, page_token, _meta_token_expiry(page_debug)))
+    except HTTPException:
+        db.rollback()
+        raise
+    except (httpx.TimeoutException, httpx.TransportError, ValueError):
+        db.rollback()
+        raise HTTPException(status_code=502, detail="تعذر الاتصال بخدمات Meta للتحقق والتجديد؛ لم يتم تغيير الرموز المحفوظة")
+
+    # Persist only after every currently-linked page has passed validation.
+    connection.encrypted_user_access_token = encrypt_social_token(refreshed_user_token)
+    connection.token_expires_at = _meta_token_expiry(refreshed_debug)
+    connection.granted_scopes = ",".join(sorted(granted))
+    connection.meta_user_name = str(me_data.get("name") or connection.meta_user_name)
+    for account, page_token, page_expiry in updates:
+        account.encrypted_access_token = encrypt_social_token(page_token)
+        account.token_expires_at = page_expiry
+        account.connection_status = "connected"
+    db.commit()
+    return {
+        "refreshed": True,
+        "personal_account": connection.meta_user_name,
+        "pages_refreshed": len(updates),
+        "message": "تم التحقق من الحساب الشخصي وتجديد رموز الصفحات المرتبطة دون تغيير توزيعها على المساحات",
+    }
 
 
 # --- 5. Social Accounts ---
