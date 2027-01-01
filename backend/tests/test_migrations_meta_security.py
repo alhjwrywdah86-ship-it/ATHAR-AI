@@ -124,6 +124,12 @@ async def test_meta_page_import_keeps_page_tokens_scoped_to_each_workspace(monke
                 ]
 
             monkeypatch.setattr(routes, "_load_meta_pages", fake_pages)
+            async def fake_token_debug(_client, _token):
+                return {"is_valid": True, "app_id": "test-app", "user_id": "meta-user",
+                        "scopes": ["pages_show_list", "pages_read_engagement", "pages_manage_posts"],
+                        "expires_at": int((datetime.now(timezone.utc) + timedelta(days=30)).timestamp())}
+
+            monkeypatch.setattr(routes, "_debug_meta_token", fake_token_debug)
             monkeypatch.setattr(routes, "encrypt_social_token", lambda token: "encrypted:" + token)
             monkeypatch.setattr(routes, "serialize_social_account", lambda row: {
                 "id": row.id, "workspace_id": row.workspace_id, "page_id": row.page_id
@@ -259,6 +265,10 @@ async def test_facebook_page_cannot_be_assigned_to_two_workspaces_of_same_owner(
                          "access_token": "PAGE_TOKEN_DUPLICATE_TEST", "tasks": ["CREATE_CONTENT"]}]
 
             monkeypatch.setattr(routes, "_load_meta_pages", fake_pages)
+            async def fake_token_debug(_client, _token):
+                return {"is_valid": True, "app_id": "test-app", "user_id": "meta-user",
+                        "scopes": ["pages_show_list", "pages_read_engagement", "pages_manage_posts"]}
+            monkeypatch.setattr(routes, "_debug_meta_token", fake_token_debug)
             with pytest.raises(HTTPException) as exc:
                 await routes.meta_import_pages(routes.MetaPagesImportRequest(page_ids=["123456789"]), second, owner, db)
             assert exc.value.status_code == 409
@@ -590,3 +600,165 @@ async def test_meta_page_listing_rejects_connection_missing_required_scopes(monk
         await routes._load_meta_pages(connection)
     assert exc.value.status_code == 403
     assert "صلاحيات" in exc.value.detail
+
+
+
+@pytest.mark.asyncio
+async def test_meta_refresh_validates_and_rotates_five_linked_page_tokens_atomically(monkeypatch):
+    engine = create_engine("sqlite:///:memory:")
+    Base.metadata.create_all(engine)
+    factory = sessionmaker(bind=engine, expire_on_commit=False)
+    scopes = ["pages_show_list", "pages_read_engagement", "pages_manage_posts"]
+    expiry = int((datetime.now(timezone.utc) + timedelta(days=45)).timestamp())
+
+    class FakeResponse:
+        status_code = 200
+        def __init__(self, payload):
+            self.payload = payload
+        def json(self):
+            return self.payload
+
+    class FakeClient:
+        async def __aenter__(self):
+            return self
+        async def __aexit__(self, *args):
+            return False
+        async def get(self, url, params=None):
+            if url.endswith("/oauth/access_token"):
+                return FakeResponse({"access_token": "ROTATED_PERSONAL_TOKEN", "expires_in": 5184000})
+            if url.endswith("/me"):
+                return FakeResponse({"id": "meta-user-five", "name": "One Personal Account"})
+            if url.endswith("/me/permissions"):
+                return FakeResponse({"data": [{"permission": item, "status": "granted"} for item in scopes]})
+            raise AssertionError(f"Unexpected Meta URL: {url}")
+
+    async def fake_debug(_client, _token):
+        return {"is_valid": True, "app_id": "test-app", "user_id": "meta-user-five",
+                "scopes": scopes, "expires_at": expiry}
+
+    async def fake_pages(_connection):
+        return [
+            {"id": str(100000 + i), "name": f"Page {i}", "access_token": f"ROTATED_PAGE_TOKEN_{i}",
+             "tasks": ["CREATE_CONTENT"]}
+            for i in range(1, 6)
+        ]
+
+    monkeypatch.setattr(routes.httpx, "AsyncClient", FakeClient)
+    monkeypatch.setattr(routes, "_debug_meta_token", fake_debug)
+    monkeypatch.setattr(routes, "_load_meta_pages", fake_pages)
+
+    try:
+        with factory() as db:
+            owner = User(full_name="Five Pages", email="five-pages@example.test", password_hash="test")
+            db.add(owner)
+            db.flush()
+            workspaces = [Workspace(owner_user_id=owner.id, name=f"Workspace {i}") for i in range(1, 6)]
+            db.add_all(workspaces)
+            db.flush()
+            connection = MetaUserConnection(
+                owner_user_id=owner.id, meta_user_id="meta-user-five",
+                encrypted_user_access_token=routes.encrypt_social_token("OLD_PERSONAL_TOKEN"),
+                token_expires_at=datetime.now(timezone.utc) + timedelta(days=10),
+                granted_scopes=",".join(scopes),
+            )
+            db.add(connection)
+            accounts = []
+            for i, ws in enumerate(workspaces, start=1):
+                account = SocialAccount(
+                    workspace_id=ws.id, platform="facebook", page_id=str(100000 + i),
+                    page_name=f"Page {i}",
+                    encrypted_access_token=routes.encrypt_social_token(f"OLD_PAGE_TOKEN_{i}"),
+                    token_expires_at=datetime.now(timezone.utc) + timedelta(days=10),
+                    connection_status="connected",
+                )
+                db.add(account)
+                accounts.append(account)
+            db.commit()
+
+            result = await routes.meta_refresh_tokens(owner, db)
+            assert result["refreshed"] is True
+            assert result["pages_refreshed"] == 5
+            assert routes.decrypt_social_token(connection.encrypted_user_access_token) == "ROTATED_PERSONAL_TOKEN"
+            assert connection.meta_user_id == "meta-user-five"
+            for i, account in enumerate(accounts, start=1):
+                assert routes.decrypt_social_token(account.encrypted_access_token) == f"ROTATED_PAGE_TOKEN_{i}"
+                assert account.connection_status == "connected"
+                assert account.token_expires_at is not None
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_meta_refresh_failure_keeps_all_old_page_tokens_unchanged(monkeypatch):
+    engine = create_engine("sqlite:///:memory:")
+    Base.metadata.create_all(engine)
+    factory = sessionmaker(bind=engine, expire_on_commit=False)
+    scopes = ["pages_show_list", "pages_read_engagement", "pages_manage_posts"]
+
+    class FakeResponse:
+        status_code = 200
+        def __init__(self, payload):
+            self.payload = payload
+        def json(self):
+            return self.payload
+
+    class FakeClient:
+        async def __aenter__(self):
+            return self
+        async def __aexit__(self, *args):
+            return False
+        async def get(self, url, params=None):
+            if url.endswith("/oauth/access_token"):
+                return FakeResponse({"access_token": "NEW_PERSONAL_TOKEN", "expires_in": 3600})
+            if url.endswith("/me"):
+                return FakeResponse({"id": "meta-user-atomic", "name": "One Account"})
+            if url.endswith("/me/permissions"):
+                return FakeResponse({"data": [{"permission": item, "status": "granted"} for item in scopes]})
+            raise AssertionError(url)
+
+    async def fake_debug(_client, _token):
+        return {"is_valid": True, "app_id": "test-app", "user_id": "meta-user-atomic", "scopes": scopes}
+
+    async def incomplete_pages(_connection):
+        return [{"id": "200001", "name": "Only Page 1", "access_token": "NEW_PAGE_TOKEN",
+                 "tasks": ["CREATE_CONTENT"]}]
+
+    monkeypatch.setattr(routes.httpx, "AsyncClient", FakeClient)
+    monkeypatch.setattr(routes, "_debug_meta_token", fake_debug)
+    monkeypatch.setattr(routes, "_load_meta_pages", incomplete_pages)
+
+    try:
+        with factory() as db:
+            owner = User(full_name="Atomic Refresh", email="atomic-refresh@example.test", password_hash="test")
+            db.add(owner)
+            db.flush()
+            workspaces = [Workspace(owner_user_id=owner.id, name=f"Atomic {i}") for i in range(5)]
+            db.add_all(workspaces)
+            db.flush()
+            connection = MetaUserConnection(
+                owner_user_id=owner.id, meta_user_id="meta-user-atomic",
+                encrypted_user_access_token=routes.encrypt_social_token("OLD_PERSONAL_TOKEN"),
+                granted_scopes=",".join(scopes),
+            )
+            db.add(connection)
+            accounts = []
+            for i, ws in enumerate(workspaces, start=1):
+                account = SocialAccount(
+                    workspace_id=ws.id, platform="facebook", page_id=str(200000 + i),
+                    page_name=f"Atomic Page {i}",
+                    encrypted_access_token=routes.encrypt_social_token(f"OLD_PAGE_TOKEN_{i}"),
+                    connection_status="connected",
+                )
+                db.add(account)
+                accounts.append(account)
+            db.commit()
+            with pytest.raises(HTTPException) as exc:
+                await routes.meta_refresh_tokens(owner, db)
+            assert exc.value.status_code == 409
+            db.expire_all()
+            assert routes.decrypt_social_token(connection.encrypted_user_access_token) == "OLD_PERSONAL_TOKEN"
+            for i, account in enumerate(accounts, start=1):
+                db.refresh(account)
+                assert routes.decrypt_social_token(account.encrypted_access_token) == f"OLD_PAGE_TOKEN_{i}"
+    finally:
+        engine.dispose()
