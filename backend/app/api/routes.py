@@ -923,6 +923,24 @@ def _meta_graph_url(path: str) -> str:
     return f"https://graph.facebook.com/{get_settings().META_GRAPH_API_VERSION}/{path.lstrip('/')}"
 
 
+def _assert_single_meta_identity(connection: Optional[MetaUserConnection], meta_user_id: str) -> None:
+    """Keep all five workspaces under the one originally linked personal account."""
+    if connection and not secrets.compare_digest(
+        str(connection.meta_user_id), str(meta_user_id)
+    ):
+        raise HTTPException(
+            status_code=409,
+            detail="هذا الحساب يختلف عن حساب Facebook الشخصي المرتبط حالياً؛ لا يمكن استبداله تلقائياً حفاظاً على ربط الصفحات الخمس.",
+        )
+
+
+REQUIRED_META_PAGE_SCOPES = {
+    "pages_show_list",
+    "pages_read_engagement",
+    "pages_manage_posts",
+}
+
+
 @router.get("/meta/connection")
 def meta_connection_status(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     connection = db.query(MetaUserConnection).filter(MetaUserConnection.owner_user_id == user.id).first()
@@ -1041,6 +1059,17 @@ async def meta_oauth_callback(
     connection = db.query(MetaUserConnection).filter(
         MetaUserConnection.owner_user_id == state_row.owner_user_id
     ).first()
+    try:
+        _assert_single_meta_identity(connection, str(me["id"]))
+    except HTTPException:
+        # Do not silently replace the central personal account: doing so could
+        # detach or invalidate the existing five-page workspace arrangement.
+        response = RedirectResponse(
+            frontend + "?" + urlencode({"meta_oauth": "error", "reason": "account_mismatch"}),
+            status_code=302,
+        )
+        response.delete_cookie("athar_meta_oauth_state", path="/api/v1/meta/oauth")
+        return response
     if connection is None:
         connection = MetaUserConnection(
             owner_user_id=state_row.owner_user_id, meta_user_id=str(me["id"]),
@@ -1063,6 +1092,14 @@ async def meta_oauth_callback(
 
 
 async def _load_meta_pages(connection: MetaUserConnection) -> list[dict]:
+    granted_scopes = {
+        scope.strip() for scope in (connection.granted_scopes or "").split(",") if scope.strip()
+    }
+    if not REQUIRED_META_PAGE_SCOPES.issubset(granted_scopes):
+        raise HTTPException(
+            status_code=403,
+            detail="اتصال Facebook لا يحتوي على جميع صلاحيات إدارة الصفحات المطلوبة؛ أعد الربط ووافق على الصلاحيات.",
+        )
     if connection.token_expires_at:
         expiry = connection.token_expires_at
         if expiry.tzinfo is None:
