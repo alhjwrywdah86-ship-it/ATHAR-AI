@@ -15,7 +15,7 @@ from app.db.models import Base, MetaOAuthState, MetaUserConnection, SocialAccoun
 import app.api.routes as routes
 
 
-def test_fresh_database_upgrade_is_repeatable(tmp_path, monkeypatch):
+def test_fresh_application_bootstrap_then_upgrade_is_repeatable(tmp_path, monkeypatch):
     db_path = tmp_path / "fresh.sqlite"
     url = f"sqlite:///{db_path}"
     monkeypatch.setenv("DATABASE_URL", url)
@@ -24,11 +24,15 @@ def test_fresh_database_upgrade_is_repeatable(tmp_path, monkeypatch):
     get_settings.cache_clear()
     engine = create_engine(url)
     try:
+        # Production startup creates missing ORM tables first, then applies
+        # the versioned migration to upgrade any older schema in place.
         Base.metadata.create_all(engine)
         cfg = Config(str(Path(__file__).resolve().parents[1] / "alembic.ini"))
         command.upgrade(cfg, "head")
         command.upgrade(cfg, "head")
         inspector = inspect(engine)
+        with engine.connect() as conn:
+            assert conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "20270101_0001"
         assert "meta_oauth_states" in inspector.get_table_names()
         assert "meta_user_connections" in inspector.get_table_names()
         assert "publish_quotas" in inspector.get_table_names()
@@ -49,7 +53,17 @@ def test_legacy_database_upgrade_adds_missing_columns(tmp_path, monkeypatch):
         with engine.begin() as conn:
             conn.execute(text("CREATE TABLE users (id VARCHAR(36) PRIMARY KEY)"))
             conn.execute(text("CREATE TABLE workspaces (id VARCHAR(36) PRIMARY KEY, owner_user_id VARCHAR(36))"))
-            conn.execute(text("CREATE TABLE publish_schedule (id VARCHAR(36) PRIMARY KEY, status VARCHAR(30) NOT NULL, recurrence_rule VARCHAR(40) NOT NULL)"))
+            conn.execute(text("""
+                CREATE TABLE publish_schedule (
+                    id VARCHAR(36) PRIMARY KEY,
+                    status VARCHAR(30) NOT NULL
+                        CONSTRAINT ck_sched_status
+                        CHECK (status IN ('pending', 'processing', 'published', 'failed', 'cancelled')),
+                    recurrence_rule VARCHAR(40) NOT NULL
+                        CONSTRAINT ck_sched_recurrence
+                        CHECK (recurrence_rule IN ('once', 'daily', 'weekly', 'fajr_adhkar', 'morning_adhkar', 'evening_adhkar'))
+                )
+            """))
         cfg = Config(str(Path(__file__).resolve().parents[1] / "alembic.ini"))
         command.upgrade(cfg, "head")
         inspector = inspect(engine)
@@ -59,6 +73,9 @@ def test_legacy_database_upgrade_adds_missing_columns(tmp_path, monkeypatch):
         assert {"processing_started_at", "quota_date"}.issubset(
             {c["name"] for c in inspector.get_columns("publish_schedule")}
         )
+        schedule_checks = {c["name"]: c["sqltext"] for c in inspector.get_check_constraints("publish_schedule")}
+        assert "uncertain" in schedule_checks["ck_sched_status"]
+        assert "friday_special" in schedule_checks["ck_sched_recurrence"]
         assert {"meta_oauth_states", "meta_user_connections", "publish_quotas"}.issubset(
             set(inspector.get_table_names())
         )
