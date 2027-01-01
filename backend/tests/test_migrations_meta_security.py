@@ -708,6 +708,8 @@ async def test_meta_refresh_failure_keeps_all_old_page_tokens_unchanged(monkeypa
             return self.payload
 
     class FakeClient:
+        def __init__(self, *args, **kwargs):
+            pass
         async def __aenter__(self):
             return self
         async def __aexit__(self, *args):
