@@ -1720,6 +1720,24 @@
       });
       const refreshPagesBtn = el('button', 'btn btn-secondary', 'عرض صفحات الحساب');
       refreshPagesBtn.type = 'button';
+      const refreshTokensBtn = el('button', 'btn btn-secondary', 'التحقق وتجديد رموز الصفحات');
+      refreshTokensBtn.type = 'button';
+      refreshTokensBtn.addEventListener('click', async () => {
+        if (!window.confirm('سيتم التحقق من الحساب الشخصي والصفحات المرتبطة بهذه المساحات وتجديد الرموز الصالحة. هل تريد المتابعة؟')) return;
+        refreshTokensBtn.disabled = true;
+        const previousLabel = refreshTokensBtn.textContent;
+        refreshTokensBtn.textContent = 'جارٍ التحقق والتجديد...';
+        try {
+          const result = await window.AtharApi.request('/api/v1/meta/token/refresh', { method: 'POST' });
+          showToast(result.message || ('تم تجديد رموز ' + (result.pages_refreshed || 0) + ' صفحة'));
+          await loadPages();
+        } catch (err) {
+          showToast(err.message || 'تعذر التحقق من رموز Facebook وتجديدها', true);
+        } finally {
+          refreshTokensBtn.disabled = false;
+          refreshTokensBtn.textContent = previousLabel;
+        }
+      });
       const pageList = el('div', 'form-stack');
       pageList.style.gap = '10px';
       const importBtn = el('button', 'btn btn-emerald', 'إضافة الصفحات المحددة إلى هذه المساحة');
@@ -1786,7 +1804,7 @@
           importBtn.disabled = false;
         }
       });
-      metaActions.append(oauthBtn, refreshPagesBtn);
+      metaActions.append(oauthBtn, refreshPagesBtn, refreshTokensBtn);
       metaCard.append(metaStatus, metaActions, pageList, importBtn);
       wrap.appendChild(metaCard);
       window.AtharApi.request('/api/v1/meta/connection').then((status) => {
