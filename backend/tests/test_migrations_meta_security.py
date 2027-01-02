@@ -772,3 +772,80 @@ async def test_meta_refresh_failure_keeps_all_old_page_tokens_unchanged(monkeypa
                 assert routes.decrypt_social_token(account.encrypted_access_token) == f"OLD_PAGE_TOKEN_{i}"
     finally:
         engine.dispose()
+
+
+
+@pytest.mark.asyncio
+async def test_meta_oauth_callback_debug_validates_user_token_before_persisting(monkeypatch):
+    engine = create_engine("sqlite:///:memory:")
+    Base.metadata.create_all(engine)
+    factory = sessionmaker(bind=engine, expire_on_commit=False)
+    scopes = ["pages_show_list", "pages_read_engagement", "pages_manage_posts"]
+
+    class FakeResponse:
+        status_code = 200
+        def __init__(self, payload):
+            self.payload = payload
+        def json(self):
+            return self.payload
+
+    class FakeClient:
+        def __init__(self, *args, **kwargs):
+            pass
+        async def __aenter__(self):
+            return self
+        async def __aexit__(self, *args):
+            return False
+        async def get(self, url, params=None):
+            if url.endswith("/oauth/access_token") and params.get("code"):
+                return FakeResponse({"access_token": "SHORT_USER_TOKEN"})
+            if url.endswith("/oauth/access_token") and params.get("grant_type") == "fb_exchange_token":
+                return FakeResponse({"access_token": "LONG_USER_TOKEN"})
+            if url.endswith("/me"):
+                return FakeResponse({"id": "meta-oauth-user", "name": "Verified Account"})
+            if url.endswith("/me/permissions"):
+                return FakeResponse({"data": [{"permission": scope, "status": "granted"} for scope in scopes]})
+            raise AssertionError(f"Unexpected Meta endpoint: {url}")
+
+    async def fake_debug(_client, token):
+        assert token == "LONG_USER_TOKEN"
+        return {
+            "is_valid": True, "app_id": "test-app", "user_id": "meta-oauth-user",
+            "scopes": scopes,
+            "expires_at": int((datetime.now(timezone.utc) + timedelta(days=45)).timestamp()),
+        }
+
+    monkeypatch.setattr(routes.httpx, "AsyncClient", FakeClient)
+    monkeypatch.setattr(routes, "get_settings", lambda: SimpleNamespace(
+        META_APP_ID="test-app", META_APP_SECRET="test-secret",
+        META_REDIRECT_URI="https://athar-test.example/api/v1/meta/oauth/callback",
+        META_GRAPH_API_VERSION="v27.0",
+        META_OAUTH_FRONTEND_URL="https://athar-test.example/frontend/",
+    ))
+    monkeypatch.setattr(routes, "_debug_meta_token", fake_debug)
+    monkeypatch.setattr(routes, "encrypt_social_token", lambda token: "encrypted:" + token)
+    try:
+        with factory() as db:
+            owner = User(full_name="OAuth Validated", email="oauth-validated@example.test", password_hash="test")
+            db.add(owner)
+            db.flush()
+            raw_state = "oauth-state-for-valid-token-test"
+            db.add(MetaOAuthState(
+                state_hash=hashlib.sha256(raw_state.encode()).hexdigest(),
+                owner_user_id=owner.id,
+                expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+            ))
+            db.commit()
+            request = SimpleNamespace(cookies={"athar_meta_oauth_state": raw_state})
+            response = await routes.meta_oauth_callback(
+                request=request, code="test-code", state=raw_state,
+                error=None, error_description=None, db=db,
+            )
+            assert response.status_code == 302
+            connection = db.query(MetaUserConnection).filter_by(owner_user_id=owner.id).one()
+            assert connection.meta_user_id == "meta-oauth-user"
+            assert connection.encrypted_user_access_token == "encrypted:LONG_USER_TOKEN"
+            assert connection.token_expires_at is not None
+            assert set(connection.granted_scopes.split(",")) == set(scopes)
+    finally:
+        engine.dispose()
