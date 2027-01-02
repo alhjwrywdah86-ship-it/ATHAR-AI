@@ -1039,10 +1039,16 @@ async def meta_oauth_callback(
         if long_resp.status_code >= 400 or not long_data.get("access_token"):
             raise HTTPException(status_code=502, detail="فشل الحصول على رمز Meta طويل الأجل")
         user_token = long_data["access_token"]
+        # Validate the exchanged long-lived token against this Meta app before
+        # accepting identity, permissions, or persisting any credential.
+        user_debug = await _debug_meta_token(client, user_token)
         me_resp = await client.get(_meta_graph_url("me"), params={"fields": "id,name", "access_token": user_token})
         me = me_resp.json()
         if me_resp.status_code >= 400 or not me.get("id"):
             raise HTTPException(status_code=502, detail="تعذر التحقق من حساب Facebook")
+        debug_user_id = str(user_debug.get("user_id") or "")
+        if debug_user_id and debug_user_id != str(me["id"]):
+            raise HTTPException(status_code=403, detail="هوية رمز الوصول لا تطابق حساب Facebook الذي تمت المصادقة عليه")
         permissions_resp = await client.get(_meta_graph_url("me/permissions"), params={"access_token": user_token})
         permissions_data = permissions_resp.json()
         if permissions_resp.status_code >= 400 or "error" in permissions_data:
@@ -1054,8 +1060,7 @@ async def meta_oauth_callback(
         required = {"pages_show_list", "pages_read_engagement", "pages_manage_posts"}
         if not required.issubset(granted):
             raise HTTPException(status_code=403, detail="لم يمنح Facebook جميع الصلاحيات المطلوبة لإدارة الصفحات والنشر")
-    expires_in = int(long_data.get("expires_in") or 0)
-    token_expiry = now + timedelta(seconds=expires_in) if expires_in > 0 else None
+    token_expiry = _meta_token_expiry(user_debug)
     connection = db.query(MetaUserConnection).filter(
         MetaUserConnection.owner_user_id == state_row.owner_user_id
     ).first()
